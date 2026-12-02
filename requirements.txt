@@ -1,0 +1,12 @@
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
+httpx>=0.27,<1.0
+beautifulsoup4>=4.12,<5.0
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+redis>=5.0,<7.0
+duckduckgo-search>=6.0,<9.0
+ddgs
+deep-translator>=1.11,<2.0
+google-adk>=0.4,<2.0
+litellm>=1.55

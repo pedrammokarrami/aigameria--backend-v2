@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import os
+from functools import lru_cache
+from typing import List
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """All runtime configuration, read from AIGAMERIA_* env vars / .env."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="AIGAMERIA_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    service_name: str = "aigameria-adk-backend"
+    version: str = "1.0.0"
+    host: str = "0.0.0.0"
+    # The platform (Cloud Run) injects PORT; the VPS Compose file sets AIGAMERIA_PORT.
+    port: int = Field(
+        default_factory=lambda: int(os.environ.get("PORT", "8095") or 8095)
+    )
+    log_level: str = "INFO"
+
+    # ------------------------------------------------------------------
+    # Cache: dedicated Redis DB + prefix, so nothing collides with other
+    # services that share the same Redis instance.
+    # ------------------------------------------------------------------
+    redis_url: str = "redis://127.0.0.1:6379/3"
+    redis_prefix: str = "aigameria_adk:"
+    exact_cache_ttl: int = 60 * 60 * 24  # final answer per language: 24h
+    shared_cache_ttl: int = 60 * 60 * 6  # shared English answer: 6h
+    memory_cache_size: int = 512
+    memory_cache_ttl: int = 120
+
+    # ------------------------------------------------------------------
+    # Upstream (keyless bridges + search)
+    #
+    # request_timeout stays below the 60s gateway limit in front of the
+    # container, so the service answers with a clean JSON 504 before the
+    # platform kills the request.
+    # ------------------------------------------------------------------
+    request_timeout: float = 45.0
+    upstream_timeout: float = 20.0
+    search_timeout: float = 6.0
+    fetch_timeout: float = 4.0
+    max_search_queries: int = 3
+    max_search_results_per_query: int = 5
+    reddit_search: bool = True
+    max_pages: int = 3
+    max_chars_per_page: int = 3500
+    max_context_chars: int = 12000
+    bridge_failure_threshold: int = 3
+    bridge_cooldown_seconds: float = 90.0
+
+    # Keyless bridge pool. No API keys, no signups, no credit cards.
+    pollinations_base: str = "https://text.pollinations.ai"
+    pollinations_model: str = "openai"
+    pollinations_token: str = ""  # optional free token, not required
+    ddg_base: str = "https://duckduckgo.com"
+    ddg_model: str = "gpt-4o-mini"
+    # Optional local / already-free OpenAI-compatible endpoint, comma separated.
+    local_openai_base: str = ""
+    local_openai_model: str = ""
+    local_openai_key: str = ""
+
+    # ------------------------------------------------------------------
+    # Google ADK gaming agent.
+    #
+    # OFF by default: the ADK + LiteLlm stack is memory-heavy and its model
+    # call goes back through this same container, which can stall when the
+    # platform limits concurrent requests per instance. The direct router
+    # pipeline serves the platform; enable ADK on a larger VPS, and point
+    # adk_model_base at an external keyless endpoint to avoid the self-call.
+    # ------------------------------------------------------------------
+    adk_enabled: bool = False
+    adk_model: str = "openai/aigameria-router"
+    adk_model_base: str = ""
+    adk_app_name: str = "aigameria"
+    adk_user_id: str = "aigameria-user"
+
+    cors_origins: str = "*"
+
+    @property
+    def cors_origin_list(self) -> List[str]:
+        raw = (self.cors_origins or "*").strip()
+        if not raw or raw == "*":
+            return ["*"]
+        return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+    @property
+    def local_openai_bases(self) -> List[str]:
+        return [base.strip().rstrip("/") for base in (self.local_openai_base or "").split(",") if base.strip()]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

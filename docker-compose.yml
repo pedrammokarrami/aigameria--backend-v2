@@ -1,0 +1,85 @@
+name: aigameria-adk
+
+services:
+  aigameria-adk-redis:
+    image: redis:7-alpine
+    container_name: aigameria-adk-redis
+    command:
+      - redis-server
+      - --save
+      - "60"
+      - "1"
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+    volumes:
+      - aigameria-adk-redis-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Keyless self-hosted translation for fa/ar/es so public endpoints' 429/503
+  # never blocks native output. Internal only: no published port.
+  # First boot downloads the Argos models for the listed languages (a few
+  # hundred MB); after that it works offline.
+  aigameria-adk-libretranslate:
+    image: libretranslate/libretranslate:latest
+    container_name: aigameria-adk-libretranslate
+    environment:
+      LT_LOAD_ONLY: en,fa,ar,es
+      LT_DISABLE_WEB_UI: "true"
+    volumes:
+      - aigameria-adk-lt-data:/home/libretranslate/.local
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  aigameria-adk-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aigameria-adk-backend
+    env_file:
+      - .env
+    environment:
+      PORT: "8095"
+      AIGAMERIA_REDIS_URL: redis://aigameria-adk-redis:6379/3
+      AIGAMERIA_PORT: "8095"
+      AIGAMERIA_LIBRETRANSLATE_URL: http://aigameria-adk-libretranslate:5000
+    ports:
+      - "127.0.0.1:8095:8095"
+    depends_on:
+      aigameria-adk-redis:
+        condition: service_healthy
+      aigameria-adk-libretranslate:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8095/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  aigameria-adk-redis-data:
+  aigameria-adk-lt-data:
