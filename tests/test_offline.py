@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from app.cache import digest
 from app.deep_search import DeepSearch
-from app.pipeline import guess_topic, render_markdown
+from app.pipeline import guess_game, guess_topic, render_markdown
 from app.translator import _chunk_text, detect_language, mask_terms, unmask_terms
 from app.utils import as_string_list, collapse, extract_json
 
@@ -59,8 +59,22 @@ def test_cache_digest_ignores_case_and_spacing() -> None:
 
 
 def test_guess_topic() -> None:
-    assert guess_topic("best sensitivity settings for warzone") == "best settings"
+    assert guess_topic("best sensitivity settings for warzone") == "sensitivity and aim settings"
+    assert guess_topic("best graphics settings for warzone") == "best settings"
     assert guess_topic("malenia boss guide") == "boss guide"
+
+
+def test_guess_game_names_the_game_the_web_knows() -> None:
+    assert guess_game("What is the best sensitivity in valorant?") == "Valorant"
+    assert guess_game("best smoke lineups in CS2 on Mirage") == "CS2"
+    assert guess_game("how do I get more wins in EA FC 27?") == "FC 27"
+    assert guess_game("what changed in the warzone meta?") == "Warzone"
+
+
+def test_guess_game_says_nothing_when_it_does_not_know() -> None:
+    # A wrong game sends the research to the wrong guides, so an unknown
+    # question names no game at all.
+    assert guess_game("What are the best sensitivity settings?") == ""
 
 
 def test_render_markdown_persian_headings() -> None:

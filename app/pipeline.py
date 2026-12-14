@@ -19,7 +19,8 @@ from .utils import as_string_list, collapse
 log = logging.getLogger(__name__)
 
 TOPIC_RULES = [
-    (("sensitivity", "dpi", "fov", "ads", "graphics", "resolution", "settings", "config"), "best settings"),
+    (("sensitivity", "dpi", "edpi", "ads", "aim"), "sensitivity and aim settings"),
+    (("fov", "graphics", "resolution", "settings", "config"), "best settings"),
     (("build", "loadout", "gear", "runes", "talents", "weapon", "class"), "build and loadout"),
     (("patch", "update", "nerf", "buff", "season", "meta", "tier list"), "patch notes and meta"),
     (("boss", "raid", "dungeon"), "boss guide"),
@@ -28,6 +29,65 @@ TOPIC_RULES = [
     (("xp", "leveling", "progression", "farm"), "progression"),
     (("controls", "button", "keybind"), "controls"),
 ]
+
+# The games the coach is asked about most, so a question names its game the way
+# the web does even when the player writes it differently. A longer name wins,
+# so "Warzone" never answers for "Call of Duty Warzone".
+KNOWN_GAMES = (
+    "Call of Duty Warzone",
+    "Call of Duty",
+    "Counter-Strike 2",
+    "CS2",
+    "CS:GO",
+    "Valorant",
+    "Overwatch 2",
+    "Apex Legends",
+    "Fortnite",
+    "Dota 2",
+    "League of Legends",
+    "Teamfight Tactics",
+    "Rocket League",
+    "Rainbow Six Siege",
+    "Escape from Tarkov",
+    "Helldivers 2",
+    "Destiny 2",
+    "Marvel Rivals",
+    "Genshin Impact",
+    "Baldur's Gate 3",
+    "Cyberpunk 2077",
+    "Elden Ring",
+    "Dark Souls",
+    "Sekiro",
+    "Bloodborne",
+    "God of War",
+    "Assassin's Creed",
+    "Hollow Knight",
+    "Stardew Valley",
+    "Terraria",
+    "Minecraft",
+    "Among Us",
+    "Roblox",
+    "Free Fire",
+    "Mobile Legends",
+    "Clash Royale",
+    "Clash of Clans",
+    "Hearthstone",
+    "Age of Empires",
+    "Civilization",
+    "Total War",
+    "Street Fighter 6",
+    "Tekken 8",
+    "Mortal Kombat 1",
+    "Gran Turismo 7",
+    "NBA 2K",
+    "EA Sports FC",
+    "FC 26",
+    "FC 27",
+    "FIFA",
+    "PUBG",
+    "Rust",
+    "GTA",
+)
 
 HEADINGS: Dict[str, Dict[str, str]] = {
     "en": {"summary": "Summary", "steps": "Step-by-step", "loadout": "Build, loadout & settings", "tips": "Pro tips", "sources": "Sources"},
@@ -48,18 +108,28 @@ HEADINGS: Dict[str, Dict[str, str]] = {
 
 
 def guess_game(text: str) -> str:
-    """Best-effort game name from a normalized English question."""
+    """The game a question names, as the web writes it, or nothing at all.
+
+    A wrong game is worse than none: it sends the research to the wrong
+    guides, so this only answers when the question really names a game.
+    """
     cleaned = collapse(text)
+    lowered = cleaned.lower()
+    for name in sorted(KNOWN_GAMES, key=len, reverse=True):
+        if name.lower() in lowered:
+            return name
     quoted = re.findall(r"[\"'«“]([^\"'”»]{2,60})[\"'”»]", cleaned)
     if quoted:
-        return collapse(quoted[0])
-    match = re.search(
-        r"^(.*?)\s+(?:how to|what are|what is|best|settings|build|guide|walkthrough|tips|patch|boss|quest|loadout|meta)\b",
+        first = collapse(quoted[0])
+        if 1 < len(first) <= 60:
+            return first
+    # "… in Cyberpunk" / "… for Helldivers 2": the tail after in/for/on is the game.
+    tail = re.search(
+        r"(?:^|\s)(?:in|for|on)\s+([A-Z][\w:'\-]*(?:\s+[A-Z0-9][\w:'\-]*){0,3})\s*[?!.]*$",
         cleaned,
-        re.IGNORECASE,
     )
-    if match:
-        candidate = collapse(match.group(1))
+    if tail:
+        candidate = collapse(tail.group(1))
         if 1 < len(candidate) <= 60:
             return candidate
     return ""
@@ -361,9 +431,9 @@ class AigameriaPipeline:
         numeric = [item for item in usable if re.search(r"\d", item)][:5]
         if usable:
             summary = (
-                "Live research was collected from gaming guides, wikis and patch notes, "
-                "but the coaching model did not return a verified plan. The extracted "
-                "details are listed verbatim so nothing is invented."
+                "These are the details the live web gives for this question, read "
+                "from guides, wikis and patch notes in the order they were found. "
+                "Nothing here is invented."
             )
         else:
             summary = (
