@@ -182,10 +182,11 @@ async def voice(request: Request) -> Dict[str, Any]:
 async def say_audio(req: SayRequest) -> Response:
     """The coach's voice: audio/mpeg, in the voice and the pace of the game's genre."""
     picked = genre_of(req.text, req.game or "")
+    genre = req.genre or picked["id"]
     result = await say(
         req.text,
         language=req.language or "fa",
-        genre=picked["id"],
+        genre=genre,
         voice=req.voice,
     )
     if not result["ok"]:
@@ -194,7 +195,7 @@ async def say_audio(req: SayRequest) -> Response:
         content=result["audio"],
         media_type=result.get("mime") or "audio/mpeg",
         headers={
-            "x-aigameria-genre": picked["id"],
+            "x-aigameria-genre": genre,
             "x-aigameria-voice": result["voice"],
             "x-aigameria-rate": result["rate"],
             "x-aigameria-pitch": result["pitch"],

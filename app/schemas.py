@@ -61,6 +61,7 @@ class SayRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=2000)
     language: Optional[str] = Field(default=None, max_length=12)
     game: Optional[str] = Field(default=None, max_length=120)
+    genre: Optional[str] = Field(default=None, max_length=40)
     voice: Optional[str] = Field(default=None, max_length=120)
 
 
