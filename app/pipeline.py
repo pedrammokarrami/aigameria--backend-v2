@@ -14,6 +14,7 @@ from .router import BridgeRouter
 from .schemas import AskRequest, AskResponse, GameAnswer, Source
 from .singleflight import SingleFlight
 from .speech import speech_plan
+from .smalltalk import greeting_reply
 from .translator import detect_language, normalize_question, translate_bundle
 from .utils import as_string_list, collapse
 
@@ -206,6 +207,23 @@ class AigameriaPipeline:
         deadline = started + max(15.0, self.settings.request_timeout - 3.0)
         question = collapse(req.question)
         lang = (req.language or "").strip().lower() or detect_language(question)
+        small = greeting_reply(question, lang)
+        if small is not None:
+            # A greeting is not a question for the web: the coach answers it
+            # itself, in the language it was said in, and asks for the game.
+            answer, code = small
+            structured = GameAnswer(summary=answer, language=code)
+            return AskResponse(
+                ok=True,
+                cached=False,
+                cache_tier="memory",
+                elapsed_ms=int((time.perf_counter() - started) * 1000),
+                answer_language=code,
+                query_english=question,
+                markdown=answer,
+                structured=structured,
+                speech=speech_plan(structured.model_dump(), question=question, language=code),
+            )
         question_en = await normalize_question(question, lang, self.router)
         game = collapse(req.game or "") or guess_game(question_en)
         topic = collapse(req.topic or "") or guess_topic(question_en)
