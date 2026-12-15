@@ -178,7 +178,8 @@ async def ask(req: AskRequest) -> AskResponse:
         raise HTTPException(status_code=502, detail=f"upstream error: {exc}") from exc
 
 
-def _clean_messages(raw: Any) -> List[Dict[str, str]]:    messages: List[Dict[str, str]] = []
+def _clean_messages(raw: Any) -> List[Dict[str, str]]:
+    messages: List[Dict[str, str]] = []
     if not isinstance(raw, list):
         return messages
     for item in raw:

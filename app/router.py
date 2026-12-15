@@ -84,7 +84,7 @@ class BridgeRouter:
                 name="pollinations-openai",
                 kind="openai_chat",
                 base=self.settings.pollinations_base.rstrip("/"),
-                model=self.settings.pollinations_model or "openai",
+                model=self.settings.pollinations_model or "openai-fast",
                 api_key=self.settings.pollinations_token or "",
             )
         )
@@ -93,7 +93,7 @@ class BridgeRouter:
                 name="pollinations-text-post",
                 kind="text_post",
                 base=self.settings.pollinations_base.rstrip("/"),
-                model=self.settings.pollinations_model or "openai",
+                model=self.settings.pollinations_model or "openai-fast",
             )
         )
         bridges.append(
@@ -109,7 +109,7 @@ class BridgeRouter:
                 name="pollinations-text",
                 kind="text_get",
                 base=self.settings.pollinations_base.rstrip("/"),
-                model=self.settings.pollinations_model or "openai",
+                model=self.settings.pollinations_model or "openai-fast",
             )
         )
         return bridges

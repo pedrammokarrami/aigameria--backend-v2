@@ -60,7 +60,11 @@ class Settings(BaseSettings):
 
     # Keyless bridge pool. No API keys, no signups, no credit cards.
     pollinations_base: str = "https://text.pollinations.ai"
-    pollinations_model: str = "openai"
+    # Newest model on the anonymous tier: GET /models on 2026-12-14 answered
+    # "openai-fast" — GPT-6 Luna, no reasoning (Azure). "openai" is still an
+    # alias of it; the canonical name is pinned so a renamed alias cannot move
+    # the pool onto an older model without saying so. See docs/MODEL_SOURCES.md.
+    pollinations_model: str = "openai-fast"
     pollinations_token: str = ""  # optional free token, not required
     ddg_base: str = "https://duckduckgo.com"
     ddg_model: str = "gpt-4o-mini"

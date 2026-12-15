@@ -155,6 +155,10 @@ Copy `.env.example` → `.env` and edit. Key values:
 - `AIGAMERIA_REDIS_URL` — `redis://aigameria-adk-redis:6379/3` inside Compose.
 - `AIGAMERIA_REDIS_PREFIX` — `aigameria_adk:` (never collides with other services).
 - `AIGAMERIA_LOCAL_OPENAI_BASE` — optional free OpenAI-compatible endpoints, comma separated; tried **before** the keyless public bridges.
+- `AIGAMERIA_POLLINATIONS_MODEL` — the newest model the keyless pool can ask for
+  (`openai-fast`, GPT-6 Luna); what each source can and cannot serve, and why
+  AIFreeForever is not one of them, is in
+  [`docs/MODEL_SOURCES.md`](./docs/MODEL_SOURCES.md).
 - `AIGAMERIA_ADK_ENABLED` — `false` on the 512Mi platform (ADK+LiteLlm is heavy and its model call loops back through this container); set `true` on a larger VPS, optionally with `AIGAMERIA_ADK_MODEL_BASE` pointing at an external keyless OpenAI-compatible base.
 - `AIGAMERIA_CORS_ORIGINS` — `*` or a comma separated origin list.
 - `AIGAMERIA_LIBRETRANSLATE_URL` — keyless LibreTranslate base URL
