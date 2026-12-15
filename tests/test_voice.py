@@ -32,17 +32,25 @@ def test_a_shooter_is_said_quicker_than_a_role_playing_answer() -> None:
     assert shooter["rate"].startswith("+")
 
 
-async def test_nothing_to_hear_asks_for_no_words() -> None:
-    answer = await hear(b"", language="fa")
+async def _hear(audio, **kwargs):
+    return await hear(audio, **kwargs)
+
+
+def test_nothing_to_hear_asks_for_no_words() -> None:
+    import asyncio
+
+    answer = asyncio.run(_hear(b"", language="fa"))
     assert answer["ok"] is False
     assert answer["text"] == ""
     assert answer["reason"]
 
 
-async def test_nothing_to_say_asks_for_no_voice() -> None:
+def test_nothing_to_say_asks_for_no_voice() -> None:
+    import asyncio
+
     from app.say import say
 
-    answer = await say("   ", language="fa")
+    answer = asyncio.run(say("   ", language="fa"))
     assert answer["ok"] is False
     assert answer["audio"] == b""
     assert answer["reason"]
