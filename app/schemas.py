@@ -57,6 +57,13 @@ class SpeechRequest(BaseModel):
     question: Optional[str] = Field(default=None, max_length=400)
 
 
+class SayRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+    language: Optional[str] = Field(default=None, max_length=12)
+    game: Optional[str] = Field(default=None, max_length=120)
+    voice: Optional[str] = Field(default=None, max_length=120)
+
+
 class AskResponse(BaseModel):
     ok: bool = True
     cached: bool = False

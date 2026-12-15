@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List
 
 import httpx
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
@@ -23,9 +23,11 @@ from .deep_search import DeepSearch
 from .diagnostics import recent as recent_diagnostics
 from .pipeline import AigameriaPipeline
 from .router import BridgeRouter
-from .schemas import AskRequest, AskResponse, SpeechRequest
+from .schemas import AskRequest, AskResponse, SayRequest, SpeechRequest
 from .singleflight import SingleFlight
-from .speech import speech_plan
+from .speech import genre_of, speech_plan
+from .hear import hear
+from .say import say
 
 log = logging.getLogger(__name__)
 
@@ -157,6 +159,47 @@ async def speak(req: SpeechRequest) -> Dict[str, Any]:
         question=req.question or req.text,
         game=req.game or "",
         language=req.language,
+    )
+
+
+@app.post("/api/v1/voice")
+async def voice(request: Request) -> Dict[str, Any]:
+    """The words of a recording: the browser sends the audio, the coach hears it."""
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Send the recording as the body.")
+    language = request.query_params.get("lang") or None
+    result = await hear(body, language=language)
+    if not result["ok"]:
+        raise HTTPException(
+            status_code=422,
+            detail=result["reason"] or "Nothing was said in that recording.",
+        )
+    return {"ok": True, "text": result["text"], "language": result["language"]}
+
+
+@app.post("/api/v1/say")
+async def say_audio(req: SayRequest) -> Response:
+    """The coach's voice: audio/mpeg, in the voice and the pace of the game's genre."""
+    picked = genre_of(req.text, req.game or "")
+    result = await say(
+        req.text,
+        language=req.language or "fa",
+        genre=picked["id"],
+        voice=req.voice,
+    )
+    if not result["ok"]:
+        raise HTTPException(status_code=503, detail=result["reason"])
+    return Response(
+        content=result["audio"],
+        media_type=result.get("mime") or "audio/mpeg",
+        headers={
+            "x-aigameria-genre": picked["id"],
+            "x-aigameria-voice": result["voice"],
+            "x-aigameria-rate": result["rate"],
+            "x-aigameria-pitch": result["pitch"],
+            "cache-control": "no-store",
+        },
     )
 
 
