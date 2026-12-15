@@ -23,8 +23,9 @@ from .deep_search import DeepSearch
 from .diagnostics import recent as recent_diagnostics
 from .pipeline import AigameriaPipeline
 from .router import BridgeRouter
-from .schemas import AskRequest, AskResponse
+from .schemas import AskRequest, AskResponse, SpeechRequest
 from .singleflight import SingleFlight
+from .speech import speech_plan
 
 log = logging.getLogger(__name__)
 
@@ -148,6 +149,17 @@ async def diagnostics() -> Dict[str, Any]:
     return {"events": recent_diagnostics(20)}
 
 
+@app.post("/api/v1/speak")
+async def speak(req: SpeechRequest) -> Dict[str, Any]:
+    """How the coach says one text aloud: its genre, its voice and the words."""
+    return speech_plan(
+        {"summary": req.text, "steps": []},
+        question=req.question or req.text,
+        game=req.game or "",
+        language=req.language,
+    )
+
+
 @app.post("/api/v1/ask", response_model=AskResponse)
 async def ask(req: AskRequest) -> AskResponse:
     services = _services()
@@ -166,8 +178,7 @@ async def ask(req: AskRequest) -> AskResponse:
         raise HTTPException(status_code=502, detail=f"upstream error: {exc}") from exc
 
 
-def _clean_messages(raw: Any) -> List[Dict[str, str]]:
-    messages: List[Dict[str, str]] = []
+def _clean_messages(raw: Any) -> List[Dict[str, str]]:    messages: List[Dict[str, str]] = []
     if not isinstance(raw, list):
         return messages
     for item in raw:

@@ -30,6 +30,33 @@ class GameAnswer(BaseModel):
     language: str = "en"
 
 
+class VoiceProfile(BaseModel):
+    language: str = "en"
+    locale: str = "en-US"
+    style: str = "Coach"
+    tone: str = ""
+    rate: float = 1.0
+    pitch: float = 1.0
+    volume: float = 1.0
+
+
+class SpeechPlan(BaseModel):
+    ok: bool = False
+    language: str = "en"
+    genre: str = "default"
+    style: str = "Coach"
+    tone: str = ""
+    text: str = ""
+    voice: VoiceProfile = Field(default_factory=VoiceProfile)
+
+
+class SpeechRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+    language: Optional[str] = Field(default=None, max_length=12)
+    game: Optional[str] = Field(default=None, max_length=120)
+    question: Optional[str] = Field(default=None, max_length=400)
+
+
 class AskResponse(BaseModel):
     ok: bool = True
     cached: bool = False
@@ -39,3 +66,4 @@ class AskResponse(BaseModel):
     query_english: str = ""
     markdown: str = ""
     structured: GameAnswer
+    speech: Optional[SpeechPlan] = None

@@ -13,6 +13,7 @@ from .deep_search import DeepSearch
 from .router import BridgeRouter
 from .schemas import AskRequest, AskResponse, GameAnswer, Source
 from .singleflight import SingleFlight
+from .speech import speech_plan
 from .translator import detect_language, normalize_question, translate_bundle
 from .utils import as_string_list, collapse
 
@@ -36,6 +37,7 @@ TOPIC_RULES = [
 KNOWN_GAMES = (
     "Call of Duty Warzone",
     "Call of Duty",
+    "Warzone",
     "Counter-Strike 2",
     "CS2",
     "CS:GO",
@@ -530,4 +532,10 @@ class AigameriaPipeline:
             query_english=question_en,
             markdown=render_markdown(model.model_dump()),
             structured=model,
+            speech=speech_plan(
+                model.model_dump(),
+                question=question_en,
+                game=model.game,
+                language=model.language or lang,
+            ),
         )
