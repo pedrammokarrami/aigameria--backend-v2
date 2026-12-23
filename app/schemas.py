@@ -65,6 +65,44 @@ class SayRequest(BaseModel):
     voice: Optional[str] = Field(default=None, max_length=120)
 
 
+class TranslateRequest(BaseModel):
+    """One subtitle line read by Game Sub, from the OCR source to the target."""
+
+    text: str = Field(..., min_length=1, max_length=2000)
+    target: str = Field(..., min_length=2, max_length=12)
+    source: Optional[str] = Field(default=None, max_length=12)
+
+
+class TranslateResponse(BaseModel):
+    ok: bool = True
+    text: str = ""
+    engine: str = "aigameria"
+    source: str = "en"
+    target: str = "fa"
+
+
+class TranslateStringsRequest(BaseModel):
+    """Game Sub's interface words, in the order the English table holds them."""
+
+    strings: List[str] = Field(..., min_length=1, max_length=400)
+    target: str = Field(..., min_length=2, max_length=12)
+    source: Optional[str] = Field(default=None, max_length=12)
+
+
+class TranslateStringsResponse(BaseModel):
+    ok: bool = True
+    translations: List[str] = Field(default_factory=list)
+    engine: str = "aigameria"
+    target: str = "fa"
+
+
+class FreeTokensRequest(BaseModel):
+    """The Free Tokens Repository: one deep-search run of the DeepSeek agent."""
+
+    prompt: Optional[str] = Field(default=None, max_length=6000)
+    language: Optional[str] = Field(default=None, max_length=12)
+
+
 class AskResponse(BaseModel):
     ok: bool = True
     cached: bool = False

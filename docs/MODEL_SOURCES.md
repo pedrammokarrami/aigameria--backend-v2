@@ -3,6 +3,27 @@
 What this service can ask for a model, which model it asks for, and what it was
 offered and could not use. Audited 2026-12-14.
 
+## The Free Tokens Repository agent (deepseek-flash)
+
+The «مخزن توکن‌های رایگان» section (`/free-tokens`, `app/free_tokens.py`) is a
+second, separate model path. It does not go through the keyless bridge pool: it
+calls DeepSeek directly with the visitor's own key
+(`AIGAMERIA_DEEPSEEK_API_KEY`, empty by default).
+
+| What | Value |
+|---|---|
+| Base | `https://api.deepseek.com` (`AIGAMERIA_DEEPSEEK_BASE`) |
+| Endpoint | `POST /chat/completions` |
+| Model | `deepseek-flash` — served by DeepSeek-V4.1-Flash-1214, the newest in the pricing table on 2026-12-14 |
+| Request | `thinking: {"type": "enabled"}` + `tools: [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]` |
+| Search | the deep thinking search runs on DeepSeek's side (up to ~20 tool calls), not in this service |
+| Usage | read exactly from the response `usage`: prompt/completion/total, cache hit/miss, reasoning tokens, server-tool counts |
+
+With thinking enabled, `deepseek_web_search` is the deep thinking search the
+docs describe (search, open_page, find_in_page); it is not billed per search,
+only the model tokens are. The ledger of exact counts lives in
+`aigameria_adk:free_tokens:ledger`.
+
 ## The pool today
 
 Every call funnels through `app/router.py`, which tries the bridges in order and

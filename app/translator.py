@@ -638,6 +638,164 @@ async def translate_text(
     return unmask_terms(raw.strip(), mapping)
 
 
+INTERFACE_SYSTEM = (
+    "You translate a game subtitle application's interface words into the target "
+    "language. You receive a JSON array of English strings and return one JSON "
+    "array with the same number of strings in the same order. Keep placeholders "
+    "such as {n}, {total}, {name} and {ms} unchanged and in that form. Output "
+    "only the JSON array."
+)
+
+
+async def translate_strings(
+    strings: List[str],
+    target: str,
+    router: BridgeRouter,
+) -> List[str]:
+    """One interface language's words, in the order the English table holds them.
+
+    Every string goes through the same keyless chain the single line uses
+    (LibreTranslate, the keyless Google endpoint, SimplyTranslate, Argos, Lingva
+    and Pollinations), eight at a time, so a whole interface is translated in
+    seconds rather than one string after another. A string the chain could not
+    translate is asked of the bridge model in a small JSON batch; when that also
+    answers short, the whole answer is refused so the page keeps English and
+    says so on its ready screen.
+    """
+    values = [str(item or "") for item in strings]
+    if not values:
+        return []
+    tgt = (target or "").strip().lower()[:12]
+    if not tgt:
+        raise ValueError("target")
+    if tgt == "en":
+        return values
+
+    masked = [mask_terms(item) for item in values]
+    gate = asyncio.Semaphore(8)
+
+    async def one(text: str, mapping: Dict[str, str]) -> Optional[str]:
+        if not text.strip():
+            return ""
+        async with gate:
+            try:
+                translated = await asyncio.wait_for(
+                    asyncio.to_thread(_keyless_translate_sync, text, tgt, "en"),
+                    timeout=12.0,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("keyless interface word failed (%s); asking the bridge", exc)
+                return None
+        word = unmask_terms(collapse(translated), mapping)
+        return word or None
+
+    out: List[Optional[str]] = list(
+        await asyncio.gather(*(one(text, mapping) for text, mapping in masked))
+    )
+
+    missing = [index for index, word in enumerate(out) if word is None]
+    for start in range(0, len(missing), 20):
+        group = missing[start : start + 20]
+        batch = [masked[index][0] for index in group]
+        prompt = (
+            f"Target language: {LANGUAGE_NAMES.get(tgt, tgt)}\n"
+            f"This JSON array contains {len(batch)} interface strings. Translate "
+            f"every string into the target language and return ONE JSON array "
+            f"with exactly {len(batch)} strings in the same order. Keep "
+            "placeholders like {n}, {total}, {name} and {ms} unchanged. Output "
+            "only the JSON array.\n\n"
+            + json.dumps(batch, ensure_ascii=False)
+        )
+        raw = await router.chat(
+            [
+                {"role": "system", "content": INTERFACE_SYSTEM},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.1,
+            max_tokens=1200,
+            timeout=20.0,
+        )
+        parsed = extract_json(raw)
+        if not isinstance(parsed, list) or len(parsed) != len(group):
+            raise ValueError("length")
+        for index, translated in zip(group, parsed):
+            mapping = masked[index][1]
+            word = unmask_terms(collapse(str(translated)), mapping)
+            out[index] = word or None
+
+    if any(word is None for word in out):
+        raise ValueError("length")
+    return [str(word) for word in out]
+
+
+async def translate_line(
+    text: str,
+    target: str,
+    router: BridgeRouter,
+    source: str = "en",
+) -> Dict[str, object]:
+    """One subtitle line in, one translated line out, with the engine's name.
+
+    The same keyless chain the coach uses, with the source language the OCR
+    engine actually read (never assumed to be English): the free keyless
+    endpoints, deep-translator, then the bridge pool. `engine` is always the
+    backend's own name — the line the Game Sub screen shows is "Aigameria
+    backend", never the name of a public site it happened to fall back to.
+    """
+    said = (text or "").strip()
+    if not said:
+        return {"ok": False, "text": "", "engine": "", "reason": "empty"}
+    src = (source or "auto").strip().lower()[:12] or "auto"
+    tgt = (target or "").strip().lower()[:12]
+    if not tgt:
+        return {"ok": False, "text": "", "engine": "", "reason": "target"}
+    if src == tgt:
+        return {"ok": True, "text": said, "engine": "aigameria"}
+
+    masked, mapping = mask_terms(said)
+    try:
+        translated = await asyncio.wait_for(
+            asyncio.to_thread(_keyless_translate_sync, masked, tgt, src),
+            timeout=8.0,
+        )
+        result = unmask_terms(translated.strip(), mapping)
+        if result:
+            return {"ok": True, "text": result, "engine": "aigameria"}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("keyless line translation failed (%s); trying deep-translator", exc)
+
+    if _has_translators():
+        try:
+            translated = await _deep_translate(masked, tgt, source=src)
+            result = unmask_terms(translated.strip(), mapping)
+            if result:
+                return {"ok": True, "text": result, "engine": "aigameria"}
+        except Exception as exc:  # noqa: BLE001
+            log.warning("deep-translator line failed (%s); falling back to the bridge", exc)
+
+    prompt = (
+        f"Target language: {LANGUAGE_NAMES.get(tgt, tgt)}\n"
+        f"Source language: {LANGUAGE_NAMES.get(src, src)}\n\n"
+        f"Text to translate:\n{masked}"
+    )
+    try:
+        raw = await router.chat(
+            [
+                {"role": "system", "content": TRANSLATE_SYSTEM},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.1,
+            max_tokens=max(400, min(4000, len(masked))),
+            timeout=12.0,
+        )
+        result = unmask_terms(raw.strip(), mapping)
+        if result:
+            return {"ok": True, "text": result, "engine": "aigameria"}
+    except Exception as exc:  # noqa: BLE001
+        log.warning("bridge line translation failed (%s)", exc)
+    return {"ok": False, "text": "", "engine": "", "reason": "translate"}
+
+
 async def normalize_question(question: str, lang: str, router: BridgeRouter) -> str:
     """Normalize the user's question to English so cache hits are shared."""
     text = collapse(question)

@@ -5,6 +5,11 @@ gaming specialist agent + a keyless model bridge pool, behind a multi-tier cache
 Runs completely isolated from `gaming-ai-router` (own folder, own Compose project,
 own Redis, own loopback port `8095`, own Nginx route `/aigameria-ai/api/v1/`).
 
+It also carries **«مخزن توکن‌های رایگان» (Free Tokens Repository)** — a separate
+section at `/free-tokens` whose agent is the newest DeepSeek model, talking to
+DeepSeek only with the visitor's own key (`AIGAMERIA_DEEPSEEK_API_KEY`). That key
+is optional: empty keeps the service keyless and the section reports no numbers.
+
 ## Architecture
 
 ```
@@ -48,6 +53,10 @@ client ──► Nginx /aigameria-ai/api/v1/ask
 |---|---|---|---|
 | GET | `/aigameria-ai/health` | `/health` | Health + redis + bridge circuit state |
 | POST | `/aigameria-ai/api/v1/ask` | `/api/v1/ask` | Gaming coach answer |
+| GET | `/aigameria-ai/free-tokens` | `/free-tokens` | «مخزن توکن‌های رایگان» page |
+| GET | `/aigameria-ai/api/v1/free-tokens` | `/api/v1/free-tokens` | Exact DeepSeek token totals + recent runs |
+| POST | `/aigameria-ai/api/v1/free-tokens/run` | `/api/v1/free-tokens/run` | One deep-search run of the DeepSeek agent |
+| GET | `/aigameria-ai/api/v1/free-tokens/email` | `/api/v1/free-tokens/email` | Email draft with the exact totals (nothing sent) |
 | POST | internal only | `/v1/chat/completions` | OpenAI-compatible layer for the ADK model |
 | GET | internal only | `/v1/models` | Model list for the ADK layer |
 | GET | internal only | `/docs` | OpenAPI docs |
@@ -90,6 +99,59 @@ Response:
 ```
 
 `cache_tier` is one of `memory`, `redis`, `redis-shared`, `singleflight`, `miss`.
+
+## Free Tokens Repository («مخزن توکن‌های رایگان»)
+
+A section of its own at `/free-tokens` (public: `/aigameria-ai/free-tokens`).
+Its agent is the newest DeepSeek model — `deepseek-flash`, served by
+**DeepSeek-V4.1-Flash-1214** — called with thinking enabled and DeepSeek's own
+server-side web tools (`deepseek_web_search` = deep thinking search, and
+`deepseek_read_url`), so the complete deep search runs on DeepSeek's side with
+the visitor's own key; this service never searches or fetches for it.
+
+The default prompt (editable on the page, and overridable with
+`AIGAMERIA_FREE_TOKENS_PROMPT` in `.env`) asks the agent for one JSON object:
+free API tokens / credits / free tiers a developer can still claim today, with
+the exact amount, how to claim it, the link, the expiry, whether a card is
+needed, the page it was read on and its confidence.
+
+**Exact numbers only.** Every number on the page comes from the `usage` object
+of the DeepSeek response — `prompt_tokens`, `completion_tokens`,
+`total_tokens`, `prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`,
+`completion_tokens_details.reasoning_tokens`, and the server-tool counts — and
+is added as an integer to the ledger (`aigameria_adk:free_tokens:ledger` in
+Redis, kept 30 days, with an in-memory fallback when Redis is down). No
+estimated count is ever recorded; a generation that failed after billing (an
+HTTP 200 body carrying `error` **and** `usage`) is still recorded, and a
+rejected key (HTTP 401) leaves the ledger untouched.
+
+Set the visitor's key in `.env` (Compose reads that file) or as a platform API
+key for the published app:
+
+```bash
+# .env next to docker-compose.yml — the DeepSeek key from https://platform.deepseek.com/api_keys
+AIGAMERIA_DEEPSEEK_API_KEY=...
+```
+
+With it empty the section stays keyless: the page says the key is not set and
+`POST /api/v1/free-tokens/run` answers `ok: false`, `error: "no_key"`.
+
+**Email.** `GET /api/v1/free-tokens/email` builds a ready draft — to
+`AIGAMERIA_FREE_TOKENS_EMAIL` (default `tokens@aigameria.com`), subject with
+the exact total, body with every exact counter and the last five runs — and a
+`mailto:` link. The server sends nothing by mail; the page shows the draft and
+the link opens it in the visitor's mail app.
+
+```bash
+curl -s https://<domain>/aigameria-ai/free-tokens | head
+curl -s https://<domain>/aigameria-ai/api/v1/free-tokens | jq .totals
+curl -s -X POST https://<domain>/aigameria-ai/api/v1/free-tokens/run \
+  -H 'Content-Type: application/json' -d '{"language":"fa"}' | jq .usage, .totals
+```
+
+A deep search run takes up to ~180s (`AIGAMERIA_DEEPSEEK_TIMEOUT`); the Nginx
+snippet gives `/aigameria-ai/api/v1/free-tokens/` a 200s read timeout. Re-copy
+`deploy/nginx/aigameria-ai.conf` and reload Nginx once for the new routes.
 
 ## Deploy on the VPS (isolated from gaming-ai-router)
 
@@ -165,7 +227,10 @@ Copy `.env.example` → `.env` and edit. Key values:
   (`http://aigameria-adk-libretranslate:5000` in Compose); empty falls back to
   the public keyless chain.
 
-No paid API keys, no credit cards, no user signups are required anywhere.
+No paid API keys, no credit cards, no user signups are required anywhere. The
+only paid provider this service can talk to is DeepSeek, and only for the Free
+Tokens Repository with the visitor's own key; the `/audit` code scan stays clean
+(no literal key in the code, an empty key in `.env.example`).
 
 ## Local checks
 

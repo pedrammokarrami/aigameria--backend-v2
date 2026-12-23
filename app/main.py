@@ -6,7 +6,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import httpx
 from fastapi import Body, FastAPI, HTTPException, Request, Response
@@ -21,11 +21,24 @@ from .cache import ResponseCache
 from .config import get_settings
 from .deep_search import DeepSearch
 from .diagnostics import recent as recent_diagnostics
+from .free_tokens import FreeTokenAgent
+from .free_tokens_page import FREE_TOKENS_HTML
 from .pipeline import AigameriaPipeline
 from .router import BridgeRouter
-from .schemas import AskRequest, AskResponse, SayRequest, SpeechRequest
+from .schemas import (
+    AskRequest,
+    AskResponse,
+    FreeTokensRequest,
+    SayRequest,
+    SpeechRequest,
+    TranslateRequest,
+    TranslateResponse,
+    TranslateStringsRequest,
+    TranslateStringsResponse,
+)
 from .singleflight import SingleFlight
 from .speech import genre_of, speech_plan
+from .translator import detect_language, translate_line, translate_strings
 from .hear import hear
 from .say import say
 
@@ -62,6 +75,7 @@ async def lifespan(app: FastAPI):
         cache=cache,
         singleflight=SingleFlight(),
     )
+    free_tokens = FreeTokenAgent(settings, client, cache)
 
     app.state.settings = settings
     app.state.services = SimpleNamespace(
@@ -72,6 +86,7 @@ async def lifespan(app: FastAPI):
         search=search,
         agent=agent,
         pipeline=pipeline,
+        free_tokens=free_tokens,
     )
     log.info(
         "%s %s listening on %s:%s (bridges=%s, redis=%s)",
@@ -123,6 +138,11 @@ async def root() -> Dict[str, Any]:
         "version": __version__,
         "docs": "/docs",
         "ask": "/api/v1/ask",
+        "translate": "/api/v1/translate",
+        "translate_strings": "/api/v1/translate/strings",
+        "say": "/api/v1/say",
+        "free_tokens": "/free-tokens",
+        "free_tokens_api": "/api/v1/free-tokens",
         "health": "/health",
         "note": "Keyless gaming coach backend; no API keys required.",
     }
@@ -139,6 +159,10 @@ async def health() -> Dict[str, Any]:
         "uptime_s": int(time.time() - SERVICE_STARTED_AT),
         "redis": "ok" if redis_ok else "unavailable",
         "adk_enabled": services.settings.adk_enabled,
+        "free_tokens": {
+            "configured": services.free_tokens.configured,
+            "model": services.free_tokens.model,
+        },
         "bridges": services.router.health(),
         "inflight": services.pipeline.singleflight.inflight_count,
         "diagnostics": recent_diagnostics(5),
@@ -201,6 +225,79 @@ async def say_audio(req: SayRequest) -> Response:
             "x-aigameria-pitch": result["pitch"],
             "cache-control": "no-store",
         },
+    )
+
+
+@app.post("/api/v1/translate", response_model=TranslateResponse)
+async def translate(req: TranslateRequest) -> TranslateResponse:
+    """One Game Sub line translated into the target language, with its engine.
+
+    The source is what the OCR engine read (or what the line itself detects as),
+    never assumed to be English; the line is translated by this backend's own
+    keyless chain, so no public translation site is ever called by the page.
+    """
+    services = _services()
+    source = (req.source or detect_language(req.text) or "en").strip().lower()[:12]
+    target = req.target.strip().lower()[:12]
+    try:
+        result = await asyncio.wait_for(
+            translate_line(req.text, target, services.router, source=source),
+            timeout=services.settings.request_timeout,
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="The line took too long to translate; try again.",
+        ) from exc
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=502,
+            detail="The Aigameria backend could not translate that line.",
+        )
+    return TranslateResponse(
+        ok=True,
+        text=str(result["text"]),
+        engine=str(result["engine"]),
+        source=source,
+        target=target,
+    )
+
+
+@app.post("/api/v1/translate/strings", response_model=TranslateStringsResponse)
+async def translate_interface(req: TranslateStringsRequest) -> TranslateStringsResponse:
+    """The application's own words in the interface language chosen at step 1.
+
+    Game Sub offers every language at its first question; a language whose
+    interface words are not written in the page is translated here from the
+    English table and kept on the device. A failure is said plainly, and the
+    ready screen states the interface stays in English.
+    """
+    services = _services()
+    target = req.target.strip().lower()[:12]
+    try:
+        translations = await asyncio.wait_for(
+            translate_strings(req.strings, target, services.router),
+            timeout=max(services.settings.request_timeout, 60.0),
+        )
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="The interface words took too long to translate; try again.",
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=502,
+            detail="The Aigameria backend could not translate the interface words.",
+        ) from exc
+    if len(translations) != len(req.strings):
+        raise HTTPException(
+            status_code=502,
+            detail="The Aigameria backend returned a different number of words.",
+        )
+    return TranslateStringsResponse(
+        ok=True,
+        translations=translations,
+        target=target,
     )
 
 
@@ -287,6 +384,30 @@ async def chat_completions(payload: Dict[str, Any] = Body(...)) -> Dict[str, Any
 async def audit_code() -> Dict[str, Any]:
     """Prove there is no paid key/SDK in the codebase or example config."""
     return audit_codebase()
+
+
+@app.get("/api/v1/free-tokens")
+async def free_tokens_state() -> Dict[str, Any]:
+    """مخزن توکن‌های رایگان: the exact DeepSeek token totals and recent runs."""
+    return await _services().free_tokens.snapshot()
+
+
+@app.post("/api/v1/free-tokens/run")
+async def free_tokens_run(req: FreeTokensRequest) -> Dict[str, Any]:
+    """Run the DeepSeek deep-search agent and add its exact token usage."""
+    return await _services().free_tokens.run(prompt=req.prompt, language=req.language)
+
+
+@app.get("/api/v1/free-tokens/email")
+async def free_tokens_email(to: Optional[str] = None) -> Dict[str, Any]:
+    """A ready email draft holding the exact token totals (nothing is sent)."""
+    return await _services().free_tokens.email_report(to=to)
+
+
+@app.get("/free-tokens", response_class=HTMLResponse)
+async def free_tokens_page() -> str:
+    """The «مخزن توکن‌های رایگان» page."""
+    return FREE_TOKENS_HTML
 
 
 @app.get("/audit", response_class=HTMLResponse)

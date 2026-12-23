@@ -88,6 +88,24 @@ class Settings(BaseSettings):
     adk_app_name: str = "aigameria"
     adk_user_id: str = "aigameria-user"
 
+    # ------------------------------------------------------------------
+    # Free Tokens Repository («مخزن توکن‌های رایگان»): the DeepSeek agent.
+    #
+    # The visitor's own DeepSeek key (env AIGAMERIA_DEEPSEEK_API_KEY, or
+    # DEEPSEEK_API_KEY) turns the agent on. With no key the section stays
+    # keyless and reports no exact token numbers instead of estimating.
+    # deepseek_model is the newest model: deepseek-flash is served by
+    # DeepSeek-V4.1-Flash-1214, with thinking and the server-side web
+    # tools (deepseek_web_search + deepseek_read_url) for the deep search.
+    # ------------------------------------------------------------------
+    deepseek_api_key: str = ""
+    deepseek_base: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-flash"
+    deepseek_timeout: float = 180.0
+    deepseek_max_tokens: int = 16000
+    free_tokens_prompt: str = ""
+    free_tokens_email: str = "tokens@aigameria.com"
+
     cors_origins: str = "*"
 
     @property
