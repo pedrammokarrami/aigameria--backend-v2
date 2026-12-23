@@ -87,7 +87,7 @@ None of these values was visible to the agent; nothing was substituted.
 | `AIGAMERIA_ADMIN_TOKEN` | FreeMilk API key card (server env) | **not entered yet** | Admin API, issuing the first project credential, `/health/nvidia`, `verify`, `/api/v1/free-tokens`, diagnostics |
 | `AIGAMERIA_NVIDIA_API_KEY` | FreeMilk API key card (server env) | **not entered yet** | Vault execution through NVIDIA, live NVIDIA verification on the preview |
 | `AIGAMERIA_DEEPSEEK_API_KEY` | FreeMilk API key card (server env) | **not entered yet** | DeepSeek independent verification and Vault routing |
-| `AIGAMERIA_VAULT_MASTER_KEY` | FreeMilk API key card (new, server env) | **not entered yet** | Encrypted provider key storage (`PUT /admin/providers/{p}/key`); env provider keys work without it |
+| `AIGAMERIA_VAULT_MASTER_KEY` | FreeMilk API key card (new, server env) | **entered by the owner** in the card (reaches the preview on the next publish; not yet observable through the admin API because the admin token is not configured) | Encrypted provider key storage (`PUT /admin/providers/{p}/key`); env provider keys work without it |
 | `NVIDIA_API_KEY` | GitHub repository secret | **not set** | The `nvidia-live` CI job (logs: "Repository secret NVIDIA_API_KEY is not set; live NVIDIA tests were skipped (nothing faked).") |
 | Redis | Preview runtime + CI | CI: `PASS` in job `vault-redis` (real redis:7-alpine, restart persistence verified — section 4). Preview: bundled loopback Redis, `"redis":"ok"` over HTTP; survives a process restart inside the container but not a container replacement | Durable storage across preview/container replacements needs an external Redis URL |
 | `AIGAMERIA_REDIS_URL` | FreeMilk API key card (new, server env) | **not entered yet** | Durable Redis for the preview (e.g. Upstash `rediss://…`); without it the preview uses its bundled loopback Redis |
@@ -154,3 +154,69 @@ PARTIAL to PASS.
   unset (the `nvidia-live` job in this run passed as *skipped* with its exact
   message), and all FreeMilk card values remain "not entered yet" — see the
   exact list below.
+
+
+## 5. Final live acceptance preparation — gates automated, waiting only on secrets
+
+- Commit `8fdad6dbe59d02545705f220485410f26f82c705` on
+  `feat/universal-token-vault`. All 10 CI checks passed on it:
+  - base workflow (offline, security, ops, vault, redis, vault-redis,
+    nvidia-live as skipped) — green;
+  - `Token Vault container redeploy persistence` run
+    https://github.com/pedrammokarrami/aigameria--backend-v2/actions/runs/51432326089
+    job `158928170627` — **PASS (2m 19s)**: production Docker image built,
+    separate `redis:7-alpine` container, app container #1 healthy against the
+    external Redis (`store_redis_scope: "external"`, bundled loopback Redis
+    not started), credential issued, quota and rate limit enforced, fixture
+    provider secret stored as Fernet ciphertext only (no raw credential or
+    key in Redis, TTL `-1`), container removed and a brand-new container
+    started from the same image: credential still authenticates, usage still
+    3 (not reset), daily quota still `429 quota_exceeded`, provider secret
+    still vault-sourced, audit persisted, logs of both containers hold no
+    secret (26 `[PASS]` lines, artifact `vault-redeploy`);
+  - `Token Vault live acceptance` run
+    https://github.com/pedrammokarrami/aigameria--backend-v2/actions/runs/51432325981
+    — both jobs ran their full setup (real `code-studio` checkout at
+    `1f8c91257b74337112a1e0ec03fca6a543ea7bf9`, Python, Node) and printed
+    `[SKIPPED]` because the repository secrets were not set yet; artifacts
+    `live-acceptance-local` and `live-acceptance-preview` uploaded.
+- Preview republished at this commit: `GET /health` → `200`,
+  `{"status":"ok", …, "redis":"ok"}`, both providers `configured:false`
+  (1 and 7 models `unverified`), no `diagnostics` key.
+- Gate status right now:
+  | Gate | Status |
+  |---|---|
+  | Persistence — process restart (real Redis+HTTP) | **PASS** (section 4) |
+  | Persistence — container recreation/redeploy (external real Redis, production image) | **PASS** (section 5, job `158928170627`) |
+  | Preview Redis connected over HTTP | **PASS** (`"redis":"ok"`, bundled loopback; external durable Redis card not entered yet) |
+  | NVIDIA live 7-model verification | **BLOCKED** — prepared and automated in `live-acceptance.yml` (job `ephemeral-live`) and the preview job; `NVIDIA_API_KEY` repository secret not set, `AIGAMERIA_NVIDIA_API_KEY` card not entered |
+  | DeepSeek independent live gate | **BLOCKED** — prepared in the same job; `DEEPSEEK_API_KEY` repository secret and `AIGAMERIA_DEEPSEEK_API_KEY` card not entered |
+  | Code Studio → Vault → provider live E2E (no stub) | **BLOCKED** — automated in both jobs using the real Code Studio code from `feat/token-vault-integration`; needs the provider key and, on the preview, the admin token |
+  | Preview quota / rate limit / rotation / revocation / expiry | **BLOCKED** — automated in `preview-live`; needs `PREVIEW_ADMIN_TOKEN`, `AIGAMERIA_ADMIN_TOKEN` on the preview and `AIGAMERIA_REDIS_URL` (external Redis) entered |
+
+### Short owner instruction to unblock every live gate
+
+1. **FreeMilk app → API key cards** (values are entered only there):
+   - `AIGAMERIA_ADMIN_TOKEN` — any long random string you choose (keep it;
+     the GitHub secret `PREVIEW_ADMIN_TOKEN` must hold the same value).
+   - `AIGAMERIA_NVIDIA_API_KEY` — your real key from build.nvidia.com.
+   - `AIGAMERIA_DEEPSEEK_API_KEY` — optional, only if DeepSeek is in scope.
+   - `AIGAMERIA_REDIS_URL` — your durable Redis URL (e.g. free Upstash
+     `rediss://default:…@host:port`); required before preview acceptance
+     issues any real credential.
+   - (`AIGAMERIA_VAULT_MASTER_KEY` is already entered.)
+2. **GitHub → repository → Settings → Secrets and variables → Actions → New
+   repository secret**:
+   - `NVIDIA_API_KEY` = the same NVIDIA key.
+   - `DEEPSEEK_API_KEY` = the DeepSeek key (optional).
+   - `PREVIEW_ADMIN_TOKEN` = the same value as `AIGAMERIA_ADMIN_TOKEN`.
+3. **Publish the preview** (Run / Publish in the app) so the card values
+   reach the server.
+4. **Trigger the live gates**: push any small commit to
+   `feat/universal-token-vault`, or GitHub → Actions → `Token Vault live
+   acceptance` → **Run workflow** (both `ephemeral-live` and `preview-live`
+   run; reports are attached as artifacts, and the existing `nvidia-live`
+   job runs `tests/test_nvidia_live.py` on every push once `NVIDIA_API_KEY`
+   exists).
+5. The live gates then record the real per-model evidence; only then does
+   Mission 10 move from PARTIAL to COMPLETE.
