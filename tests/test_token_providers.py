@@ -1065,7 +1065,9 @@ def test_error_text_never_carries_a_key_value() -> None:
         return result, snap, cache
 
     result, snap, cache = asyncio.run(scenario())
-    assert result["error_class"] == "auth"
+    assert result["ok"] is False
+    assert result["attempts"] and result["attempts"][0]["error_class"] == "auth"
+    assert "Authentication Fails" in result["error"]
     blob = json.dumps({"result": result, "snap": snap, "cache": cache.data})
     assert "SECRETVALUE1234567890" not in blob
     assert "nvapi-" not in blob
