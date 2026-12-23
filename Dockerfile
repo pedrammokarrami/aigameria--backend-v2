@@ -8,7 +8,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates redis-server \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
@@ -23,6 +23,8 @@ RUN useradd --create-home --uid 10001 aigameria \
 USER aigameria
 
 # The platform sets $PORT (8080 on Cloud Run); the VPS Compose file pins 8095.
+# scripts/start.sh starts the bundled loopback redis-server only when no
+# external Redis is configured, then execs uvicorn exactly as before.
 EXPOSE 8080
 
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port \"${PORT:-8080}\" --proxy-headers --forwarded-allow-ips='*'"]
+CMD ["sh", "/app/scripts/start.sh"]

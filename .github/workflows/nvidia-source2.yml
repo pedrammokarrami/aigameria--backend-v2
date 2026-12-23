@@ -58,6 +58,31 @@ jobs:
       - name: Universal Free Token Vault acceptance (real HTTP through the app and the SDK stub)
         run: pytest -q -s tests/test_token_vault.py tests/test_token_vault_sdk.py
 
+  vault-redis:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: .
+      AIGAMERIA_TEST_REDIS_URL: redis://127.0.0.1:6379/4
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install runtime and test dependencies
+        run: pip install -r requirements-dev.txt "uvicorn>=0.30,<1.0" "redis>=5,<7"
+      - name: Real Redis + real uvicorn HTTP acceptance, restart persistence, quota, rotation, revocation, expiry
+        run: python scripts/vault_redis_acceptance.py
+
   redis:
     runs-on: ubuntu-latest
     env:
