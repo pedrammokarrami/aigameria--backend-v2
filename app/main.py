@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from . import __version__
 from .adk_agent import GamingAgent
@@ -26,6 +26,8 @@ from .free_tokens import FreeTokenReservoir
 from .free_tokens_page import FREE_TOKENS_HTML
 from .pipeline import AigameriaPipeline
 from .router import BridgeRouter
+from .token_vault import TokenVault, new_request_id, public_envelope
+from .token_vault_api import build_token_vault_router
 from .schemas import (
     AskRequest,
     AskResponse,
@@ -78,6 +80,7 @@ async def lifespan(app: FastAPI):
     )
     free_tokens = FreeTokenReservoir(settings, client, cache)
     free_tokens.start_background()
+    token_vault = TokenVault(settings, cache, free_tokens)
 
     app.state.settings = settings
     app.state.services = SimpleNamespace(
@@ -89,6 +92,7 @@ async def lifespan(app: FastAPI):
         agent=agent,
         pipeline=pipeline,
         free_tokens=free_tokens,
+        token_vault=token_vault,
     )
     log.info(
         "%s %s listening on %s:%s (bridges=%s, redis=%s)",
@@ -171,6 +175,28 @@ def require_admin(
         raise HTTPException(status_code=status, detail=detail)
 
 
+def _token_vault() -> TokenVault:
+    return _services().token_vault
+
+
+# The Universal Free Token Vault: public API + separate admin API.
+app.include_router(build_token_vault_router(_token_vault, require_admin))
+
+
+@app.middleware("http")
+async def vault_request_size_limit(request: Request, call_next):
+    """Reject an oversized Token Vault request before its body is parsed."""
+    if request.url.path.startswith("/api/v1/token-vault/"):
+        limit = max(1, int(get_settings().vault_max_request_bytes))
+        header = request.headers.get("content-length")
+        if header and header.strip().isdigit() and int(header.strip()) > limit:
+            body = public_envelope(
+                new_request_id(), "error", None, None, "request_too_large"
+            )
+            return JSONResponse(status_code=413, content=body)
+    return await call_next(request)
+
+
 @app.get("/")
 async def root() -> Dict[str, Any]:
     services = _services()
@@ -184,6 +210,7 @@ async def root() -> Dict[str, Any]:
         "say": "/api/v1/say",
         "free_tokens": "/free-tokens",
         "free_tokens_api": "/api/v1/free-tokens",
+        "token_vault": "/api/v1/token-vault",
         "health": "/health",
         "note": "Keyless gaming coach backend; no API keys required.",
     }
@@ -203,7 +230,6 @@ async def health() -> Dict[str, Any]:
         "free_tokens": await services.free_tokens.health_summary(),
         "bridges": services.router.health(),
         "inflight": services.pipeline.singleflight.inflight_count,
-        "diagnostics": recent_diagnostics(5),
     }
 
 
@@ -214,8 +240,8 @@ async def health_nvidia(_admin: None = Depends(require_admin)) -> Dict[str, Any]
 
 
 @app.get("/api/v1/diagnostics")
-async def diagnostics() -> Dict[str, Any]:
-    """Recent stage failures (translation, search, fetch) for live debugging."""
+async def diagnostics(_admin: None = Depends(require_admin)) -> Dict[str, Any]:
+    """Recent stage failures (translation, search, fetch): admin only."""
     return {"events": recent_diagnostics(20)}
 
 

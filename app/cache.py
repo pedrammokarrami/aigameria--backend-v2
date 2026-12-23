@@ -87,6 +87,9 @@ class ResponseCache:
         self.memory = MemoryLRU(settings.memory_cache_size, settings.memory_cache_ttl)
         self._redis: Optional[Any] = None
         self._redis_ok = False
+        # Fixed-window counters (the Token Vault's per-minute rate limit),
+        # kept in memory when Redis is unavailable.
+        self._counters: dict[str, list[Any]] = {}
 
     # -- lifecycle -----------------------------------------------------
     async def connect(self) -> bool:
@@ -188,6 +191,35 @@ class ResponseCache:
             await self._redis.delete(key)
         except Exception:  # pragma: no cover
             pass
+
+    async def incr(self, key: str, ttl: int = 60) -> int:
+        """Add one to a fixed-window counter and return its new value.
+
+        Redis INCR/EXPIRE when the Redis tier is up so the count is shared
+        across workers; an in-process counter with the same expiry otherwise,
+        so a rate limit still holds in memory-only mode.
+        """
+        window = max(1, int(ttl))
+        if self._redis is not None:
+            try:
+                value = int(await self._redis.incr(key))
+                if value == 1:
+                    await self._redis.expire(key, window)
+                return value
+            except Exception as exc:  # pragma: no cover - depends on Redis
+                log.debug("redis incr failed for %s: %s", key, exc)
+        now = time.time()
+        item = self._counters.get(key)
+        if item is None or float(item[0]) <= now:
+            self._counters[key] = [now + window, 1]
+            value = 1
+        else:
+            item[1] = int(item[1]) + 1
+            value = int(item[1])
+        if len(self._counters) > 2048:
+            for name in [n for n, v in self._counters.items() if float(v[0]) <= now][:1024]:
+                self._counters.pop(name, None)
+        return value
 
     async def ttl(self, key: str) -> int:
         """Seconds until a key expires: -1 no expiry, -2 missing, -3 unavailable."""

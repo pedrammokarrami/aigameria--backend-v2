@@ -1049,6 +1049,10 @@ class DeepSeekProvider(TokenProvider):
             os.environ.get("DEEPSEEK_API_KEY") or ""
         ).strip()
 
+    def resolve_key(self, key: Optional[str] = None) -> str:
+        """The key of one request: the ephemeral override, else the configured one."""
+        return (key or "").strip() or self.key
+
     def default_model(self) -> str:
         return (self.settings.deepseek_model or "deepseek-flash").strip()
 
@@ -1059,8 +1063,9 @@ class DeepSeekProvider(TokenProvider):
     def routes(self, task: str = "chat", preferred: Optional[str] = None) -> List[str]:
         return [collapse(preferred or "") or self.default_model()]
 
-    async def discover(self) -> Dict[str, Any]:
-        if not self.configured:
+    async def discover(self, key: Optional[str] = None) -> Dict[str, Any]:
+        secret = self.resolve_key(key)
+        if not secret:
             return {
                 "ok": False,
                 "status": 0,
@@ -1070,7 +1075,7 @@ class DeepSeekProvider(TokenProvider):
                 "error_class": "not_configured",
             }
         headers = {
-            "Authorization": f"Bearer {self.key}",
+            "Authorization": f"Bearer {secret}",
             "Accept": "application/json",
         }
         try:
@@ -1127,14 +1132,15 @@ class DeepSeekProvider(TokenProvider):
             "error_class": "",
         }
 
-    async def balance(self) -> Tuple[Optional[Dict[str, Any]], str]:
-        if not self.configured:
+    async def balance(self, key: Optional[str] = None) -> Tuple[Optional[Dict[str, Any]], str]:
+        secret = self.resolve_key(key)
+        if not secret:
             return None, "no key configured"
         try:
             response = await self.client.get(
                 self.base + "/user/balance",
                 headers={
-                    "Authorization": f"Bearer {self.key}",
+                    "Authorization": f"Bearer {secret}",
                     "Accept": "application/json",
                 },
                 timeout=httpx.Timeout(15.0, connect=10.0),
@@ -1179,11 +1185,13 @@ class DeepSeekProvider(TokenProvider):
         language: str,
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
+        key: Optional[str] = None,
     ) -> ProviderResult:
         started = time.perf_counter()
         chosen = collapse(model or "") or self.default_model()
         zero = parse_usage(DEEPSEEK, {})
-        if not self.configured:
+        secret = self.resolve_key(key)
+        if not secret:
             return ProviderResult(
                 provider=DEEPSEEK,
                 model=chosen,
@@ -1208,7 +1216,7 @@ class DeepSeekProvider(TokenProvider):
             "stream": False,
         }
         headers = {
-            "Authorization": f"Bearer {self.key}",
+            "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }

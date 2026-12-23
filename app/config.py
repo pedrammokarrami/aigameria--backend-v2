@@ -156,6 +156,28 @@ class Settings(BaseSettings):
     admin_token: str = ""
     admin_allow_open: bool = False
 
+    # ------------------------------------------------------------------
+    # AIGAMERIA Universal Free Token Vault (app/token_vault.py).
+    #
+    # A provider-independent API at /api/v1/token-vault/... that consuming
+    # projects call with their own project credential. Provider names,
+    # provider keys, the model registry and every routing decision stay on
+    # this server; the public responses are sanitized. Provider keys can
+    # come from the env vars above or be stored encrypted at rest with
+    # vault_master_key (Fernet; the key itself is never stored).
+    # ------------------------------------------------------------------
+    vault_master_key: str = ""
+    vault_require_tls: bool = True
+    vault_default_credential_ttl_s: int = 30 * 24 * 3600
+    vault_requests_per_minute: int = 20
+    vault_requests_per_day: int = 500
+    vault_tokens_per_day: int = 200000
+    vault_max_input_chars: int = 8000
+    vault_max_request_bytes: int = 65536
+    vault_max_output_tokens: int = 4096
+    vault_idempotency_ttl_s: int = 24 * 3600
+    vault_store_max_projects: int = 200
+
     cors_origins: str = "*"
 
     @property

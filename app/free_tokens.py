@@ -559,9 +559,11 @@ class FreeTokenReservoir:
         preferred: Optional[str],
         task: str,
         key: Optional[str] = None,
+        provider_keys: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         state = await self.health.load()
         now = time.time()
+        overrides = provider_keys if isinstance(provider_keys, dict) else {}
         candidates: List[Dict[str, Any]] = []
         skipped: List[Dict[str, Any]] = []
         providers_to_try = (
@@ -574,7 +576,8 @@ class FreeTokenReservoir:
             )
         for pname in providers_to_try:
             provider = self.providers[pname]
-            has_key = provider.configured or (
+            override = str(overrides.get(pname) or "").strip()
+            has_key = provider.configured or bool(override) or (
                 pname == NVIDIA and bool((key or "").strip())
             )
             if not has_key:
@@ -647,8 +650,15 @@ class FreeTokenReservoir:
         failover: Optional[bool] = None,
         timeout: Optional[float] = None,
         key: Optional[str] = None,
+        provider_keys: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """One routed request; every billed call is recorded exactly once."""
+        """One routed request; every billed call is recorded exactly once.
+
+        ``key`` is an ephemeral NVIDIA key for this one run (as before);
+        ``provider_keys`` maps a provider name to a server-side key used for
+        this run only (the Token Vault's encrypted provider secrets). Neither
+        the key values nor ``provider_keys`` are ever echoed in the result.
+        """
         started = time.perf_counter()
         text = collapse(prompt or "") or self.prompt
         lang = collapse(language or "")[:12] or "fa"
@@ -673,14 +683,17 @@ class FreeTokenReservoir:
             "requested_model": preferred or "",
             "task": wanted_task,
         }
-        plan = await self._plan(want, preferred, wanted_task, key)
+        plan = await self._plan(want, preferred, wanted_task, key, provider_keys)
         candidates = list(plan["candidates"])
         if not allow_failover:
             candidates = candidates[:1]
         candidates = candidates[: max(1, int(self.settings.nvidia_max_attempts))]
         if not candidates:
-            configured = any(p.configured for p in self.providers.values()) or bool(
-                (key or "").strip()
+            overrides = provider_keys if isinstance(provider_keys, dict) else {}
+            configured = (
+                any(p.configured for p in self.providers.values())
+                or bool((key or "").strip())
+                or any(bool(str(value or "").strip()) for value in overrides.values())
             )
             error = "not_configured" if not configured else "no_healthy_model"
             message = (
@@ -710,27 +723,22 @@ class FreeTokenReservoir:
 
         attempts: List[Dict[str, Any]] = []
         winner: Optional[ProviderResult] = None
+        overrides = provider_keys if isinstance(provider_keys, dict) else {}
         for index, cand in enumerate(candidates):
             pname = str(cand["provider"])
             mname = str(cand["model"])
             prov = self.providers[pname]
-            if pname == NVIDIA:
-                res = await prov.complete(
-                    model=mname,
-                    prompt=text,
-                    language=lang,
-                    max_tokens=max_tokens,
-                    timeout=timeout,
-                    key=key,
-                )
-            else:
-                res = await prov.complete(
-                    model=mname,
-                    prompt=text,
-                    language=lang,
-                    max_tokens=max_tokens,
-                    timeout=timeout,
-                )
+            use_key = str(overrides.get(pname) or "").strip()
+            if not use_key and pname == NVIDIA and (key or "").strip():
+                use_key = str(key or "").strip()
+            res = await prov.complete(
+                model=mname,
+                prompt=text,
+                language=lang,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                key=use_key or None,
+            )
             attempt = {
                 "attempt": index + 1,
                 "explicit": bool(cand.get("explicit")),

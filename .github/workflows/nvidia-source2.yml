@@ -44,6 +44,20 @@ jobs:
       - name: Deploy and rollback validation (stubbed docker, curl, python3)
         run: sudo bash scripts/verify_deploy_rollback.sh
 
+  vault:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: .
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Universal Free Token Vault acceptance (real HTTP through the app and the SDK stub)
+        run: pytest -q -s tests/test_token_vault.py tests/test_token_vault_sdk.py
+
   redis:
     runs-on: ubuntu-latest
     env:

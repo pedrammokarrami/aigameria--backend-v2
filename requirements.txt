@@ -4,6 +4,8 @@ httpx>=0.27,<1.0
 beautifulsoup4>=4.12,<5.0
 pydantic>=2.7,<3.0
 pydantic-settings>=2.3,<3.0
+# Token Vault: provider keys encrypted at rest (Fernet) with the master key.
+cryptography>=42,<47
 redis>=5.0,<7.0
 duckduckgo-search>=6.0,<9.0
 ddgs
