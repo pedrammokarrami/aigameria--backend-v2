@@ -35,9 +35,35 @@ if [ ! -f "$BACKUP_DIR/docker-compose.yml" ]; then
   exit 1
 fi
 
-log "1/5 restoring ${TARGET_DIR} from ${BACKUP_DIR}"
+# Safety: the restore is `rsync --delete`, so refuse anything that could
+# delete the backup or wipe the wrong directory.
+BACKUP_REAL="$(cd "$BACKUP_DIR" && pwd -P)"
 $SUDO mkdir -p "$TARGET_DIR"
-$SUDO rsync -a --delete "$BACKUP_DIR"/ "$TARGET_DIR"/
+TARGET_REAL="$(cd "$TARGET_DIR" && pwd -P)"
+if [ "$TARGET_REAL" = "/" ]; then
+  log "the target is the filesystem root; refusing to restore it"
+  exit 1
+fi
+if [ "$BACKUP_REAL" = "$TARGET_REAL" ]; then
+  log "the backup is the target itself (${BACKUP_REAL}); nothing rolled back"
+  exit 1
+fi
+case "$BACKUP_REAL" in
+  "$TARGET_REAL"/*)
+    log "the backup is inside the target (${BACKUP_REAL}); refusing (rsync --delete would remove it)"
+    exit 1
+    ;;
+esac
+if [ ! -f "$BACKUP_DIR/.aigameria-backup" ]; then
+  if [ "${AIGAMERIA_ROLLBACK_FORCE:-}" != "1" ]; then
+    log "${BACKUP_DIR} has no .aigameria-backup marker (it was not made by deploy_vps.sh); refusing (set AIGAMERIA_ROLLBACK_FORCE=1 to override)"
+    exit 1
+  fi
+  log "WARNING: ${BACKUP_DIR} has no .aigameria-backup marker; forced by AIGAMERIA_ROLLBACK_FORCE=1"
+fi
+
+log "1/5 restoring ${TARGET_DIR} from ${BACKUP_DIR}"
+$SUDO rsync -a --delete --exclude .aigameria-backup "$BACKUP_DIR"/ "$TARGET_DIR"/
 
 log "2/5 rebuilding and starting the isolated stack"
 cd "$TARGET_DIR"

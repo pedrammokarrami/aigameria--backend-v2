@@ -112,6 +112,8 @@ pass "rollback_vps.sh ran to completion (newest backup by default)"
 grep -q "AIGAMERIA_ADMIN_TOKEN=$OLD_ADMIN" "$TARGET/.env" \
   || fail "rollback did not restore .env"
 [ -d "$BACKUP_MADE" ] || fail "rollback removed the backup"
+[ ! -e "$TARGET/.aigameria-backup" ] \
+  || fail "the backup marker leaked into the target"
 pass "rollback restored code and .env and kept the backup"
 
 grep -q "docker compose up -d --build" "$STUB_LOG" \
@@ -133,6 +135,34 @@ if AIGAMERIA_TARGET_DIR="$TARGET" AIGAMERIA_BACKUP_DIR="$BACKUPS" \
   fail "rollback accepted a directory without docker-compose.yml"
 fi
 pass "rollback takes an explicit backup and refuses one without docker-compose.yml"
+
+# --- rollback safety guards ------------------------------------------------
+NO_MARKER="$WORK/no-marker"
+mkdir -p "$NO_MARKER"
+cp "$BACKUP_MADE/docker-compose.yml" "$NO_MARKER/docker-compose.yml"
+if AIGAMERIA_TARGET_DIR="$TARGET" AIGAMERIA_BACKUP_DIR="$BACKUPS" \
+  bash "$REPO_DIR/scripts/rollback_vps.sh" "$NO_MARKER" >/dev/null 2>&1; then
+  fail "rollback accepted a folder without the .aigameria-backup marker"
+fi
+AIGAMERIA_ROLLBACK_FORCE=1 AIGAMERIA_TARGET_DIR="$TARGET" \
+  AIGAMERIA_BACKUP_DIR="$BACKUPS" \
+  bash "$REPO_DIR/scripts/rollback_vps.sh" "$NO_MARKER" >/dev/null 2>&1 \
+  || fail "AIGAMERIA_ROLLBACK_FORCE=1 did not override the missing marker"
+pass "rollback needs the backup marker unless AIGAMERIA_ROLLBACK_FORCE=1"
+
+if AIGAMERIA_TARGET_DIR="$TARGET" AIGAMERIA_BACKUP_DIR="$BACKUPS" \
+  bash "$REPO_DIR/scripts/rollback_vps.sh" "$TARGET" >/dev/null 2>&1; then
+  fail "rollback accepted the target itself as the backup"
+fi
+INSIDE="$TARGET/inside-backup"
+mkdir -p "$INSIDE"
+cp -a "$BACKUP_MADE/." "$INSIDE/"
+if AIGAMERIA_TARGET_DIR="$TARGET" AIGAMERIA_BACKUP_DIR="$BACKUPS" \
+  bash "$REPO_DIR/scripts/rollback_vps.sh" "$INSIDE" >/dev/null 2>&1; then
+  fail "rollback accepted a backup inside the target"
+fi
+[ -f "$INSIDE/.aigameria-backup" ] || fail "the inside backup was lost"
+pass "rollback refuses the target itself and a backup inside the target"
 
 bash -n "$REPO_DIR/scripts/deploy_vps.sh" || fail "deploy_vps.sh has a syntax error"
 bash -n "$REPO_DIR/scripts/rollback_vps.sh" || fail "rollback_vps.sh has a syntax error"

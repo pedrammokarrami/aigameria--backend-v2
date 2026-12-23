@@ -28,9 +28,21 @@ fi
 
 log "0/8 backup of the current deployment -> ${BACKUP_DIR}"
 if [ -f "$TARGET_DIR/docker-compose.yml" ]; then
+  TARGET_REAL="$(cd "$TARGET_DIR" && pwd -P)"
+  $SUDO mkdir -p "$BACKUP_ROOT"
+  BACKUP_ROOT_REAL="$(cd "$BACKUP_ROOT" && pwd -P)"
+  case "${BACKUP_ROOT_REAL}/" in
+    "$TARGET_REAL"/*)
+      log "WARNING: the backup ${BACKUP_ROOT_REAL} is inside the target; a later rollback would refuse it"
+      ;;
+  esac
   $SUDO mkdir -p "$BACKUP_DIR"
   $SUDO chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
-  $SUDO rsync -a "$TARGET_DIR"/ "$BACKUP_DIR"/
+  $SUDO rsync -a --exclude .aigameria-backup "$TARGET_DIR"/ "$BACKUP_DIR"/
+  printf 'target=%s\nstamp=%s\n' "$TARGET_DIR" "$STAMP" \
+    | $SUDO tee "$BACKUP_DIR/.aigameria-backup" >/dev/null
+  $SUDO chmod 600 "$BACKUP_DIR/.aigameria-backup"
+  log "backup marker written (.aigameria-backup); it holds no secret"
   log "rollback: sudo bash ${TARGET_DIR}/scripts/rollback_vps.sh ${BACKUP_DIR}"
 else
   log "no current deployment found; nothing to back up"

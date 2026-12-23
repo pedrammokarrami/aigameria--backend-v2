@@ -146,8 +146,13 @@ nothing is deployed until the owner approves the merge and the VPS run.
    ```
    It restores the target with `rsync --delete`, rebuilds the same isolated
    Compose project, waits for `/health` and reinstalls the Nginx snippet
-   from the restored tree. Backups are never deleted by the scripts.
-   CI validates both scripts (stubbed docker/curl/python3, fake tokens) with
+   from the restored tree. Backups are never deleted by the scripts, and the
+   rollback refuses unsafe targets: a folder without `docker-compose.yml`,
+   the target itself, a backup inside the target, the filesystem root, or a
+   folder without the `.aigameria-backup` marker (`deploy_vps.sh` writes it;
+   `AIGAMERIA_ROLLBACK_FORCE=1` overrides the marker check). The marker
+   never lands in the target and holds no secret. CI validates both scripts
+   (stubbed docker/curl/python3, fake tokens) with
    `sudo bash scripts/verify_deploy_rollback.sh` in the `ops` job.
 
 ## 6. Isolation and failover
