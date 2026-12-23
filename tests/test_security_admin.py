@@ -182,7 +182,14 @@ def test_no_alternative_path_bypasses_the_admin_gate(monkeypatch: Any, caplog: A
             "/api/v1/free-tokens",
             headers={"X-Admin-Token": ADMIN_TOKEN},
         ).status_code == 200
-    assert ADMIN_TOKEN not in caplog.text
+    # the application itself never logs the token (the test client logs its own
+    # request URL, which is the query in the line above, not the app log)
+    app_log = "\n".join(
+        record.getMessage()
+        for record in caplog.records
+        if record.name.startswith("app.")
+    )
+    assert ADMIN_TOKEN not in app_log
 
 
 def test_health_reports_fail_closed_free_tokens_without_a_token(monkeypatch: Any) -> None:
