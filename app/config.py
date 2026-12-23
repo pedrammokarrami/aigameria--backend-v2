@@ -72,6 +72,12 @@ class Settings(BaseSettings):
     local_openai_base: str = ""
     local_openai_model: str = ""
     local_openai_key: str = ""
+    # Petros Token Pools: the Aigameria AI pool (OpenAI-compatible). When the
+    # base URL and API key are set it is the first bridge for every answer and
+    # translation; empty keeps the keyless bridge pool exactly as it is.
+    petros_base_url: str = ""
+    petros_api_key: str = ""
+    petros_model: str = "petros-auto"
 
     # ------------------------------------------------------------------
     # Google ADK gaming agent.

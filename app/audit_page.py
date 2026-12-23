@@ -220,7 +220,7 @@ th{color:#9aa7b4;font-weight:600}
       health = {};
     }
     var bridges = (health.bridges || []).map(function (b) { return String(b.name || ""); });
-    var allowed = ["pollinations-openai", "pollinations-text-post", "duckduckgo-ai-chat", "pollinations-text", "local-openai"];
+    var allowed = ["petros-pool", "pollinations-openai", "pollinations-text-post", "duckduckgo-ai-chat", "pollinations-text", "local-openai"];
     var keyless = bridges.length > 0 && bridges.every(function (name) { return allowed.indexOf(name) >= 0; });
     addRow("3", "health runtime", health.status === "ok" ? "PASS" : "FAIL", 0, "", bridges.length, "redis=" + health.redis + " adk=" + health.adk_enabled);
     addRow("3", "health keyless bridges", keyless ? "PASS" : "FAIL", 0, "", bridges.length, "bridges=" + bridges.join(","));

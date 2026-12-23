@@ -37,6 +37,8 @@ class Bridge:
     base: str
     model: str = ""
     api_key: str = ""
+    path: str = "/openai"
+    classic: bool = True  # Pollinations classic extras (private/referrer)
     failures: int = 0
     open_until: float = 0.0
 
@@ -65,6 +67,24 @@ class BridgeRouter:
     # -- pool ----------------------------------------------------------
     def _build_bridges(self) -> List[Bridge]:
         bridges: List[Bridge] = []
+
+        if self.settings.petros_base_url and self.settings.petros_api_key:
+            # Petros Token Pools first: one OpenAI-compatible door to the whole
+            # Aigameria AI pool (providers, quotas, failover, usage ledger).
+            base = self.settings.petros_base_url.rstrip("/")
+            if not base.endswith("/v1"):
+                base += "/v1"
+            bridges.append(
+                Bridge(
+                    name="petros-pool",
+                    kind="openai_chat",
+                    base=base,
+                    path="/chat/completions",
+                    model=self.settings.petros_model or "petros-auto",
+                    api_key=self.settings.petros_api_key,
+                    classic=False,
+                )
+            )
 
         if self.settings.local_openai_bases:
             model = self.settings.local_openai_model or "local-model"
@@ -215,10 +235,11 @@ class BridgeRouter:
             "messages": messages,
             "temperature": max(0.0, min(1.2, temperature)),
             "max_tokens": max(64, min(4096, max_tokens)),
-            "private": True,
-            "referrer": "aigameria.ai",
         }
-        response = await self.client.post(f"{bridge.base}/openai", json=payload, headers=headers)
+        if bridge.classic:
+            payload["private"] = True
+            payload["referrer"] = "aigameria.ai"
+        response = await self.client.post(f"{bridge.base}{bridge.path}", json=payload, headers=headers)
         response.raise_for_status()
         data = response.json()
         choices = data.get("choices") or []

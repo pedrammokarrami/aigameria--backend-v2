@@ -414,6 +414,7 @@ Copy `.env.example` → `.env` and edit. Key values:
 
 - `AIGAMERIA_REDIS_URL` — `redis://aigameria-adk-redis:6379/3` inside Compose.
 - `AIGAMERIA_REDIS_PREFIX` — `aigameria_adk:` (never collides with other services).
+- `AIGAMERIA_PETROS_BASE_URL` + `AIGAMERIA_PETROS_API_KEY` — optional Petros Token Pools pool (OpenAI-compatible); when both are set it is the **first** bridge (`petros-pool`, model `AIGAMERIA_PETROS_MODEL` default `petros-auto`) for every answer and translation, with the keyless bridges as its fallback.
 - `AIGAMERIA_LOCAL_OPENAI_BASE` — optional free OpenAI-compatible endpoints, comma separated; tried **before** the keyless public bridges.
 - `AIGAMERIA_POLLINATIONS_MODEL` — the newest model the keyless pool can ask for
   (`openai-fast`, GPT-6 Luna); what each source can and cannot serve, and why

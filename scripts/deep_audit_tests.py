@@ -275,7 +275,7 @@ PAID_REQUIREMENTS = re.compile(
 )
 ENV_KEY = re.compile(r"(?i)^\s*([A-Z0-9_]*(?:API[_-]?KEY|SECRET|TOKEN))\s*=\s*(.*)$")
 SAFE_VALUES = {"", "true", "false", "dummy", "aigameria-local", "sk-aigameria-local"}
-KEYLESS_BRIDGES = {"pollinations-openai", "pollinations-text-post", "duckduckgo-ai-chat", "pollinations-text", "local-openai"}
+KEYLESS_BRIDGES = {"petros-pool", "pollinations-openai", "pollinations-text-post", "duckduckgo-ai-chat", "pollinations-text", "local-openai"}
 
 
 def iter_audit_files() -> List[Path]:
