@@ -1313,8 +1313,9 @@ class NvidiaProvider(TokenProvider):
     def routes(self, task: str = "chat", preferred: Optional[str] = None) -> List[str]:
         return nvidia_routes(task, preferred)
 
-    async def discover(self) -> Dict[str, Any]:
-        if not self.configured:
+    async def discover(self, key: Optional[str] = None) -> Dict[str, Any]:
+        secret = self.resolve_key(key)
+        if not secret:
             return {
                 "ok": False,
                 "status": 0,
@@ -1324,7 +1325,7 @@ class NvidiaProvider(TokenProvider):
                 "error_class": "not_configured",
             }
         headers = {
-            "Authorization": f"Bearer {self.key}",
+            "Authorization": f"Bearer {secret}",
             "Accept": "application/json",
         }
         try:
