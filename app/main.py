@@ -21,7 +21,7 @@ from .cache import ResponseCache
 from .config import get_settings
 from .deep_search import DeepSearch
 from .diagnostics import recent as recent_diagnostics
-from .free_tokens import FreeTokenAgent
+from .free_tokens import FreeTokenReservoir
 from .free_tokens_page import FREE_TOKENS_HTML
 from .pipeline import AigameriaPipeline
 from .router import BridgeRouter
@@ -75,7 +75,8 @@ async def lifespan(app: FastAPI):
         cache=cache,
         singleflight=SingleFlight(),
     )
-    free_tokens = FreeTokenAgent(settings, client, cache)
+    free_tokens = FreeTokenReservoir(settings, client, cache)
+    free_tokens.start_background()
 
     app.state.settings = settings
     app.state.services = SimpleNamespace(
@@ -101,6 +102,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await free_tokens.stop_background()
         await cache.close()
         await client.aclose()
         log.info("aigameria backend shut down cleanly")
@@ -159,10 +161,7 @@ async def health() -> Dict[str, Any]:
         "uptime_s": int(time.time() - SERVICE_STARTED_AT),
         "redis": "ok" if redis_ok else "unavailable",
         "adk_enabled": services.settings.adk_enabled,
-        "free_tokens": {
-            "configured": services.free_tokens.configured,
-            "model": services.free_tokens.model,
-        },
+        "free_tokens": await services.free_tokens.health_summary(),
         "bridges": services.router.health(),
         "inflight": services.pipeline.singleflight.inflight_count,
         "diagnostics": recent_diagnostics(5),
@@ -388,19 +387,62 @@ async def audit_code() -> Dict[str, Any]:
 
 @app.get("/api/v1/free-tokens")
 async def free_tokens_state() -> Dict[str, Any]:
-    """مخزن توکن‌های رایگان: the exact DeepSeek token totals and recent runs."""
+    """مخزن توکن‌های رایگان: per-provider exact usage and real health."""
     return await _services().free_tokens.snapshot()
+
+
+@app.get("/api/v1/free-tokens/models")
+async def free_tokens_models() -> Dict[str, Any]:
+    """The NVIDIA registry (active + diagnostic) with each model's health."""
+    snapshot = await _services().free_tokens.snapshot()
+    nvidia = snapshot["nvidia"]
+    return {
+        "ok": True,
+        "active": nvidia["active_models"],
+        "diagnostic": nvidia["diagnostic_models"],
+        "active_count": nvidia["active_count"],
+        "diagnostic_count": nvidia["diagnostic_count"],
+        "baseline": nvidia["baseline"],
+        "discovery": nvidia["discovery"],
+        "revalidation": nvidia["revalidation"],
+    }
 
 
 @app.post("/api/v1/free-tokens/run")
 async def free_tokens_run(req: FreeTokensRequest) -> Dict[str, Any]:
-    """Run the DeepSeek deep-search agent and add its exact token usage."""
-    return await _services().free_tokens.run(prompt=req.prompt, language=req.language)
+    """Route one request to a healthy model and record its exact usage."""
+    return await _services().free_tokens.run(
+        prompt=req.prompt,
+        language=req.language,
+        provider=req.provider,
+        model=req.model,
+        task=req.task,
+        max_tokens=req.max_tokens,
+        failover=req.failover,
+    )
+
+
+@app.post("/api/v1/free-tokens/check")
+async def free_tokens_check() -> Dict[str, Any]:
+    """Live availability check now: GET /models for every configured provider."""
+    return await _services().free_tokens.check_live()
+
+
+@app.post("/api/v1/free-tokens/revalidate")
+async def free_tokens_revalidate() -> Dict[str, Any]:
+    """Run one bounded revalidation tick (discovery + at most N due probes)."""
+    return await _services().free_tokens.revalidate()
+
+
+@app.post("/api/v1/free-tokens/verify")
+async def free_tokens_verify() -> Dict[str, Any]:
+    """Real HTTP acceptance check of NVIDIA: one live call per active model."""
+    return await _services().free_tokens.verify_nvidia()
 
 
 @app.get("/api/v1/free-tokens/email")
 async def free_tokens_email(to: Optional[str] = None) -> Dict[str, Any]:
-    """A ready email draft holding the exact token totals (nothing is sent)."""
+    """A ready email draft holding the exact per-provider totals (nothing sent)."""
     return await _services().free_tokens.email_report(to=to)
 
 

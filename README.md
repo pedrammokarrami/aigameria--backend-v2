@@ -103,11 +103,13 @@ Response:
 ## Free Tokens Repository («مخزن توکن‌های رایگان»)
 
 A section of its own at `/free-tokens` (public: `/aigameria-ai/free-tokens`).
-Its agent is the newest DeepSeek model — `deepseek-flash`, served by
-**DeepSeek-V4.1-Flash-1214** — called with thinking enabled and DeepSeek's own
-server-side web tools (`deepseek_web_search` = deep thinking search, and
-`deepseek_read_url`), so the complete deep search runs on DeepSeek's side with
-the visitor's own key; this service never searches or fetches for it.
+It has two sources behind one provider architecture (`app/token_providers.py`
++ `app/free_tokens.py`):
+
+| # | Source | Model / models | Notes |
+|---|---|---|---|
+| 1 | DeepSeek | `deepseek-flash` (DeepSeek-V4.1-Flash-1214) | thinking + DeepSeek's own server-side web tools (`deepseek_web_search`, `deepseek_read_url`), so the deep search runs on DeepSeek's side |
+| 2 | NVIDIA | the 7 verified models on `integrate.api.nvidia.com` | non-streaming chat only (verified); no web tools; the other 26 listed models stay in the diagnostic registry |
 
 The default prompt (editable on the page, and overridable with
 `AIGAMERIA_FREE_TOKENS_PROMPT` in `.env`) asks the agent for one JSON object:
@@ -115,43 +117,138 @@ free API tokens / credits / free tiers a developer can still claim today, with
 the exact amount, how to claim it, the link, the expiry, whether a card is
 needed, the page it was read on and its confidence.
 
-**Exact numbers only.** Every number on the page comes from the `usage` object
-of the DeepSeek response — `prompt_tokens`, `completion_tokens`,
-`total_tokens`, `prompt_cache_hit_tokens`, `prompt_cache_miss_tokens`,
-`completion_tokens_details.reasoning_tokens`, and the server-tool counts — and
-is added as an integer to the ledger (`aigameria_adk:free_tokens:ledger` in
-Redis, kept 30 days, with an in-memory fallback when Redis is down). No
-estimated count is ever recorded; a generation that failed after billing (an
-HTTP 200 body carrying `error` **and** `usage`) is still recorded, and a
-rejected key (HTTP 401) leaves the ledger untouched.
+### NVIDIA source #2: the registry
 
-Set the visitor's key in `.env` (Compose reads that file) or as a platform API
-key for the published app:
+Only the 7 models the 2026-12-22 verification test answered are **active**
+(auto-routed). Each non-streaming chat completion of that test used
+`max_tokens=16`, `temperature=0`, prompt `Reply with the single word: ok`:
+
+| Model | prompt | completion | reasoning | cached | total | ms | visible text |
+|---|---|---|---|---|---|---|---|
+| nvidia/nemotron-3-nano-omni-30b-a3b-reasoning | 23 | 16 | 16 | 0 | 39 | 415 | empty at 16 tokens |
+| nvidia/nemotron-3-ultra-550b-a55b | 23 | 16 | 14 | 0 | 39 | 902 | `ok` |
+| nvidia/nemotron-3.5-lightning-30b-a3b | 23 | 16 | 16 | 0 | 39 | 556 | empty at 16 tokens |
+| nvidia/nemotron-3.5-super-vl-120b-a12b | 23 | 16 | 16 | 0 | 39 | 721 | empty at 16 tokens |
+| qwen/qwen4-35b-a3b | 29 | 16 | 16 | 0 | 45 | 961 | empty at 16 tokens |
+| poolside/laguna-xs-2.1 | 50 | 2 | 0 | 48 | 52 | 1005 | `ok` |
+| thinkingmachines/inkling-2-small | 22 | 16 | 14 | 0 | 38 | 16422 | empty at 16 tokens |
+
+**Imported baseline:** prompt **193**, completion **98**, reasoning **92**,
+cached **48**, total **291** (193 + 98). It is stored beside the live counters
+and labelled on the page, in the API and in the email as **historical test
+measurements — NOT remaining quota and NOT available free credits**.
+
+The other 26 listed models are never auto-routed: 11 account-level 404, 4
+endpoint/path 404, 3 degraded 400, 1 safety-screening 503 and 7 timeout. They
+stay in the diagnostic registry (`GET /api/v1/free-tokens/models`) and are
+re-checked only by the background revalidation when their cooldown is over.
+
+Capabilities are recorded as verified, never assumed: `chat` = true for the 7,
+`reasoning` = true only where the test reported reasoning tokens (not
+`poolside/laguna-xs-2.1`), `visible_text` = `verified` only for
+`nemotron-3-ultra-550b-a55b` and `poolside/laguna-xs-2.1`,
+`streaming`/`vision` = `unverified`, `embeddings` = false. Tasks:
+`chat` (all 7), `reasoning` (6), `visible` (the 2 with verified visible text).
+A reasoning-only answer (empty visible text, reasoning tokens > 0) is a valid
+answer; the page says so and never shows reasoning tokens as visible output.
+When the whole budget went into thinking (`finish_reason: "length"`), NVIDIA
+gets one retry with a doubled budget (capped at
+`AIGAMERIA_NVIDIA_MAX_TOKENS_CAP`); both calls are billed and both exact
+`usage` objects are counted.
+
+### Exact numbers only, per provider
+
+Every live number comes from the `usage` object of a provider response —
+`prompt_tokens`, `completion_tokens`, `total_tokens`, plus `reasoning_tokens`
+(inside completion) and `cached_tokens` (inside prompt). `cached_tokens` and
+`reasoning_tokens` are subsets and are never added on top, so the total is
+always `prompt_tokens + completion_tokens`. The ledger keeps one counter set
+per provider (`aigameria_adk:free_tokens:ledger` in Redis, 30 days, memory
+fallback); the aggregate totals are the sum of the provider totals plus the
+baseline once, so nothing is double-counted. The old flat DeepSeek ledger is
+migrated on read (`cache_hit_tokens` becomes `cached_tokens`).
+
+A generation that failed after billing (HTTP 200 carrying `error` and `usage`)
+is still recorded; a rejected key (401) leaves the ledger untouched and blocks
+that provider until its cooldown. No balance is invented: the page/API shows a
+`balance` only when the provider actually answered a balance call (DeepSeek
+`GET /user/balance`); NVIDIA exposes no balance endpoint here, so it is `null`
+with that note.
+
+### Reliability
+
+- per-model health (`unverified` → `healthy` / `degraded` / `unavailable`),
+  stored in `aigameria_adk:free_tokens:health` (Redis + memory fallback);
+- circuit breaker: a failure opens the circuit (timeout/network/5xx back off
+  `AIGAMERIA_NVIDIA_COOLDOWN_SECONDS` doubling with consecutive failures; 429
+  uses the rate-limit cooldown; account/model/endpoint/degraded/safety use
+  `AIGAMERIA_NVIDIA_UNAVAILABLE_COOLDOWN_SECONDS`); a model with an open
+  circuit is skipped by routing, so it is not retried on every request;
+- failure classification per model: `auth`, `balance`, `forbidden`,
+  `account_404`, `model_404`, `endpoint_404`, `degraded_400`, `safety_503`,
+  `not_listed`, `timeout`, `network`, `rate_limited`, `server_error`,
+  `generation_failed`, `empty_response`, `invalid_request`, `content_blocked`;
+  provider-level classes (`auth`/`balance`/`forbidden`) block the provider;
+- live availability check `POST /api/v1/free-tokens/check` (GET `/models` on
+  each configured provider, DeepSeek balance too; active models missing from
+  the list are marked `not_listed` and restored when listed again);
+- background revalidation (on by default, every `AIGAMERIA_NVIDIA_REVALIDATE_INTERVAL`,
+  at most `AIGAMERIA_NVIDIA_REVALIDATE_BATCH` due probes per tick, probe
+  timeout `AIGAMERIA_NVIDIA_PROBE_TIMEOUT`; manual tick:
+  `POST /api/v1/free-tokens/revalidate`); models whose cooldown is running
+  are not probed again until `next_revalidation_at` passes;
+- routing and failover: `POST /api/v1/free-tokens/run` takes
+  `provider` (`auto`/`deepseek`/`nvidia`), `task` (`chat`/`reasoning`/`visible`),
+  `model`, `max_tokens`, `failover`. `auto` tries the providers in source order
+  and fails over to the next healthy candidate (up to
+  `AIGAMERIA_NVIDIA_MAX_ATTEMPTS`); a model named explicitly is attempted once
+  even when its circuit is open, then the active models follow.
+
+### Keys and API
 
 ```bash
-# .env next to docker-compose.yml — the DeepSeek key from https://platform.deepseek.com/api_keys
-AIGAMERIA_DEEPSEEK_API_KEY=...
+# .env next to docker-compose.yml
+AIGAMERIA_DEEPSEEK_API_KEY=...   # https://platform.deepseek.com/api_keys
+AIGAMERIA_NVIDIA_API_KEY=...     # https://build.nvidia.com (API keys)
 ```
 
-With it empty the section stays keyless: the page says the key is not set and
-`POST /api/v1/free-tokens/run` answers `ok: false`, `error: "no_key"`.
+With a key empty its source is simply not configured (`/free-tokens` shows
+which sources are configured; with none configured `run` answers
+`ok: false`, `error: "not_configured"`).
 
-**Email.** `GET /api/v1/free-tokens/email` builds a ready draft — to
-`AIGAMERIA_FREE_TOKENS_EMAIL` (default `tokens@aigameria.com`), subject with
-the exact total, body with every exact counter and the last five runs — and a
-`mailto:` link. The server sends nothing by mail; the page shows the draft and
-the link opens it in the visitor's mail app.
+| Method | Path (public) | Container | Purpose |
+|---|---|---|---|
+| GET | `/aigameria-ai/free-tokens` | `/free-tokens` | admin page: totals, sources, models, health, history |
+| GET | `/aigameria-ai/api/v1/free-tokens` | `/api/v1/free-tokens` | snapshot: per-provider usage (live/baseline/total), health, NVIDIA registry |
+| GET | `/aigameria-ai/api/v1/free-tokens/models` | `/api/v1/free-tokens/models` | NVIDIA active + diagnostic registry with health |
+| POST | `/aigameria-ai/api/v1/free-tokens/run` | `/api/v1/free-tokens/run` | one routed request (exact usage recorded) |
+| POST | `/aigameria-ai/api/v1/free-tokens/check` | `/api/v1/free-tokens/check` | live availability check now |
+| POST | `/aigameria-ai/api/v1/free-tokens/revalidate` | `/api/v1/free-tokens/revalidate` | one bounded revalidation tick |
+| POST | `/aigameria-ai/api/v1/free-tokens/verify` | `/api/v1/free-tokens/verify` | real HTTP acceptance check of NVIDIA (7 calls) |
+| GET | `/aigameria-ai/api/v1/free-tokens/email` | `/api/v1/free-tokens/email` | email draft with the exact per-provider totals (nothing sent) |
 
 ```bash
-curl -s https://<domain>/aigameria-ai/free-tokens | head
-curl -s https://<domain>/aigameria-ai/api/v1/free-tokens | jq .totals
+curl -s https://<domain>/aigameria-ai/api/v1/free-tokens | jq '.totals, (.sources[] | {provider, configured, usage})'
+curl -s https://<domain>/aigameria-ai/api/v1/free-tokens/models | jq '.active_count, .diagnostic_count, .baseline'
 curl -s -X POST https://<domain>/aigameria-ai/api/v1/free-tokens/run \
-  -H 'Content-Type: application/json' -d '{"language":"fa"}' | jq .usage, .totals
+  -H 'Content-Type: application/json' \
+  -d '{"provider":"nvidia","task":"chat","failover":true}' | jq .provider, .model, .usage
+curl -s -X POST https://<domain>/aigameria-ai/api/v1/free-tokens/verify | jq .ok, .totals
 ```
 
-A deep search run takes up to ~180s (`AIGAMERIA_DEEPSEEK_TIMEOUT`); the Nginx
-snippet gives `/aigameria-ai/api/v1/free-tokens/` a 200s read timeout. Re-copy
-`deploy/nginx/aigameria-ai.conf` and reload Nginx once for the new routes.
+A DeepSeek deep search run takes up to ~180s (`AIGAMERIA_DEEPSEEK_TIMEOUT`);
+the Nginx snippet gives `/aigameria-ai/api/v1/free-tokens/` a 200s read
+timeout. Re-copy `deploy/nginx/aigameria-ai.conf` and reload Nginx once for
+the new routes.
+
+**Tests.** Offline: `pytest -q tests/test_offline.py tests/test_token_providers.py`
+(fake transport, no network). Live NVIDIA: `tests/test_nvidia_live.py` runs
+real HTTP against integrate.api.nvidia.com when `NVIDIA_API_KEY` (or
+`AIGAMERIA_NVIDIA_API_KEY`) is set and skips otherwise; the GitHub Actions
+workflow `.github/workflows/nvidia-source2.yml` runs both (live needs the
+`NVIDIA_API_KEY` repository secret). The admin page's
+«تأیید زندهٔ NVIDIA» button calls the same acceptance check on the server
+(`POST /api/v1/free-tokens/verify`) and shows the exact evidence.
 
 ## Deploy on the VPS (isolated from gaming-ai-router)
 

@@ -1,27 +1,23 @@
-"""Free Tokens Repository («مخزن توکن‌های رایگان»): the DeepSeek deep-search agent.
+"""Free Tokens Reservoir («مخزن توکن‌های رایگان»): the providers and the ledger.
 
-The section lives at /free-tokens. Its agent is the newest DeepSeek model
-(``deepseek-flash``, served by DeepSeek-V4.1-Flash-1214) with thinking enabled
-and DeepSeek's own server-side web tools (``deepseek_web_search`` for deep
-thinking search and ``deepseek_read_url``), so the complete search runs on
-DeepSeek's side and the user's key is the only account involved.
+Source #1 is DeepSeek, source #2 is NVIDIA (see ``app/token_providers.py``).
+This module owns what both sources share: the prompt, the per-provider ledger
+of exact token counters, route planning with failover, live availability
+checks, the NVIDIA verification run and the background revalidation.
 
-Every call records the EXACT usage the DeepSeek response reported — prompt,
-completion and total tokens, cache-hit/miss input, thinking tokens, and the
-server-tool request counts — and adds those integers to a ledger kept in Redis
-under this service's own prefix. The page shows those exact numbers.
-
-The visitor's own key is read from AIGAMERIA_DEEPSEEK_API_KEY (or
-DEEPSEEK_API_KEY). With no key the section stays keyless and says so instead
-of inventing a number.
+Every number the page, the API and the email report show comes from the exact
+``usage`` object of a provider response (or, for the imported NVIDIA baseline,
+from the stored measurements of the 2026-12-22 verification test — explicitly
+labelled as historical measurements, NOT remaining quota and NOT available
+free credits). ``cached_tokens`` and ``reasoning_tokens`` are subsets of
+``prompt_tokens`` and ``completion_tokens``: they are stored beside them and
+never added on top, so nothing is double-counted.
 """
 
 from __future__ import annotations
 
 import asyncio
-import datetime as _datetime
 import logging
-import os
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
@@ -31,35 +27,40 @@ import httpx
 from . import diagnostics
 from .cache import ResponseCache
 from .config import Settings
-from .utils import collapse, extract_json
+from .token_providers import (
+    COUNTER_FIELDS,
+    DEEPSEEK,
+    EXTRA_FIELDS,
+    NVIDIA,
+    NVIDIA_ACTIVE_MODELS,
+    NVIDIA_BASELINE_NOTE,
+    NVIDIA_DIAGNOSTIC_MODELS,
+    NVIDIA_TASKS,
+    NVIDIA_VERIFIED_AT,
+    NVIDIA_VERIFIED_TEST,
+    NVIDIA_VERIFY_PROMPT,
+    PROVIDER_ORDER,
+    REQUEST_CLASSES,
+    USAGE_FIELDS,
+    DeepSeekProvider,
+    HealthTracker,
+    NvidiaProvider,
+    ProviderResult,
+    _int,
+    _now,
+    nvidia_baseline,
+    nvidia_model_spec,
+    parse_usage,
+)
+from .utils import collapse
 
 log = logging.getLogger(__name__)
 
 SECTION_NAME = "مخزن توکن‌های رایگان"
 SECTION_NAME_EN = "Free Tokens Repository"
 LEDGER_KEY = "free_tokens:ledger"
+LEDGER_VERSION = 2
 RUNS_KEPT = 12
-
-# The exact counters, in the order the page and the ledger read them.
-TOKEN_FIELDS = (
-    "prompt_tokens",
-    "completion_tokens",
-    "total_tokens",
-    "cache_hit_tokens",
-    "cache_miss_tokens",
-    "reasoning_tokens",
-    "searches",
-    "fetches",
-    "image_searches",
-)
-
-SYSTEM_INSTRUCTION = (
-    "You are the Aigameria Free Tokens agent. You research the live web for free AI "
-    "API tokens, free credits and free tiers a developer can still claim today. You "
-    "use the web search and URL reader tools, you open and read every page you cite, "
-    "and you never invent an amount, a limit, an expiry or a link. You answer with "
-    "one valid JSON object only."
-)
 
 DEFAULT_PROMPT = """You are the Aigameria «مخزن توکن‌های رایگان» agent — a live-web researcher for free AI API tokens and credits.
 
@@ -100,125 +101,37 @@ Return ONLY one valid JSON object (no prose, no code fences) in this exact shape
 Write the human-readable text in Persian (فارسی); keep provider names, URLs and API words in English exactly as they appear on the page."""
 
 
-def _now() -> str:
-    return _datetime.datetime.utcnow().isoformat(timespec="seconds") + "Z"
+def _empty_usage() -> Dict[str, int]:
+    return {name: 0 for name in USAGE_FIELDS}
 
 
-def _int(value: Any) -> int:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return number if number > 0 else 0
+def empty_counters() -> Dict[str, int]:
+    counters = {name: 0 for name in COUNTER_FIELDS}
+    counters["runs"] = 0
+    return counters
+
+
+def empty_provider_ledger() -> Dict[str, Any]:
+    return {
+        "counters": empty_counters(),
+        "runs_history": [],
+        "updated_at": "",
+    }
 
 
 def empty_ledger() -> Dict[str, Any]:
-    ledger: Dict[str, Any] = {name: 0 for name in TOKEN_FIELDS}
-    ledger["runs"] = 0
-    ledger["runs_history"] = []
-    ledger["updated_at"] = ""
-    return ledger
+    return {"version": LEDGER_VERSION, "providers": {}, "updated_at": ""}
 
 
-def exact_usage(raw: Dict[str, Any]) -> Dict[str, int]:
-    """The exact token counts a DeepSeek response reported, as integers.
+class FreeTokenReservoir:
+    """The reservoir: route a prompt to a healthy provider model and record the
+    exact usage of every billed call, per provider, never double-counted.
 
-    Reads both the OpenAI-style names (prompt_tokens / completion_tokens) and
-    the Messages-style ones (input_tokens / output_tokens), so either protocol
-    lands on the same counters.
-    """
-    raw = raw if isinstance(raw, dict) else {}
-    prompt = _int(raw.get("prompt_tokens", raw.get("input_tokens")))
-    completion = _int(raw.get("completion_tokens", raw.get("output_tokens")))
-    total = _int(raw.get("total_tokens"))
-    if not total:
-        total = prompt + completion
-    details = raw.get("completion_tokens_details") or raw.get("output_tokens_details") or {}
-    if not isinstance(details, dict):
-        details = {}
-    tools = raw.get("server_tool_use") or {}
-    if not isinstance(tools, dict):
-        tools = {}
-    return {
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": total,
-        "cache_hit_tokens": _int(
-            raw.get("prompt_cache_hit_tokens", raw.get("cache_read_input_tokens"))
-        ),
-        "cache_miss_tokens": _int(raw.get("prompt_cache_miss_tokens")),
-        "reasoning_tokens": _int(
-            details.get("reasoning_tokens", details.get("thinking_tokens"))
-        ),
-        "searches": _int(tools.get("web_search_requests", tools.get("tool_search"))),
-        "fetches": _int(tools.get("web_fetch_requests", tools.get("tool_fetch"))),
-        "image_searches": _int(tools.get("tool_image_search")),
-    }
-
-
-def _clean_sources(items: List[dict]) -> List[dict]:
-    seen = set()
-    out: List[dict] = []
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        url = str(item.get("url") or "").strip()
-        if not url.startswith("http") or url in seen:
-            continue
-        seen.add(url)
-        out.append({"title": collapse(str(item.get("title") or url))[:200], "url": url[:500]})
-        if len(out) >= 20:
-            break
-    return out
-
-
-def tool_trace(data: Dict[str, Any]) -> Dict[str, Any]:
-    """What the agent did: its server-tool steps, queries and read sources."""
-    data = data if isinstance(data, dict) else {}
-    choices = data.get("choices") if isinstance(data.get("choices"), list) else []
-    message: Dict[str, Any] = {}
-    if choices and isinstance(choices[0], dict) and isinstance(choices[0].get("message"), dict):
-        message = choices[0]["message"]
-    steps = 0
-    queries: List[str] = []
-    raw_sources: List[dict] = []
-    calls = message.get("server_tool_calls") if isinstance(message.get("server_tool_calls"), list) else []
-    for step in calls:
-        if not isinstance(step, dict):
-            continue
-        for call in step.get("calls") or []:
-            if not isinstance(call, dict):
-                continue
-            steps += 1
-            action = call.get("action") if isinstance(call.get("action"), dict) else {}
-            if action.get("type") == "search":
-                for query in action.get("queries") or []:
-                    text = collapse(str(query))
-                    if text and text not in queries:
-                        queries.append(text)
-            for source in call.get("sources") or []:
-                if isinstance(source, dict):
-                    raw_sources.append(source)
-    annotations = message.get("annotations") if isinstance(message.get("annotations"), list) else []
-    for annotation in annotations:
-        if not isinstance(annotation, dict):
-            continue
-        citation = annotation.get("url_citation")
-        if isinstance(citation, dict):
-            raw_sources.append(citation)
-    return {
-        "steps": steps,
-        "queries": queries[:30],
-        "sources": _clean_sources(raw_sources),
-    }
-
-
-class FreeTokenAgent:
-    """The DeepSeek deep-search agent that fills the Free Tokens Repository.
-
-    The ledger of exact token counts is kept in Redis (same prefix as every
-    other key of this service) and in memory, so the counters survive a
-    restart when Redis is up and still read correctly when it is down.
+    The ledger lives in Redis under this service's own prefix
+    (``aigameria_adk:free_tokens:ledger``) with a memory fallback, so the
+    counters survive a restart when Redis is up and still read correctly when
+    it is down. Health/circuit state lives beside it under
+    ``aigameria_adk:free_tokens:health``.
     """
 
     def __init__(
@@ -230,25 +143,16 @@ class FreeTokenAgent:
         self.settings = settings
         self.client = client
         self.cache = cache
-        self._memory = empty_ledger()
+        self.health = HealthTracker(settings, cache)
+        self.providers: Dict[str, Any] = {
+            DEEPSEEK: DeepSeekProvider(settings, client),
+            NVIDIA: NvidiaProvider(settings, client),
+        }
+        self._memory: Dict[str, Any] = self._ensure_ledger(empty_ledger())
         self._lock = asyncio.Lock()
+        self._task: Optional[asyncio.Task] = None
 
-    # -- configuration -------------------------------------------------
-    @property
-    def model(self) -> str:
-        return (self.settings.deepseek_model or "deepseek-flash").strip()
-
-    @property
-    def key(self) -> str:
-        return (
-            (self.settings.deepseek_api_key or "").strip()
-            or (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
-        )
-
-    @property
-    def configured(self) -> bool:
-        return bool(self.key)
-
+    # -- configuration ---------------------------------------------------
     @property
     def prompt(self) -> str:
         return (self.settings.free_tokens_prompt or "").strip() or DEFAULT_PROMPT
@@ -258,31 +162,92 @@ class FreeTokenAgent:
         return (self.settings.free_tokens_email or "").strip() or "tokens@aigameria.com"
 
     # -- ledger ----------------------------------------------------------
-    def _totals(self, ledger: Dict[str, Any]) -> Dict[str, int]:
-        totals = {name: _int(ledger.get(name)) for name in TOKEN_FIELDS}
-        totals["runs"] = _int(ledger.get("runs"))
-        return totals
-
-    def _merge(self, stored: Any) -> Dict[str, Any]:
-        ledger = empty_ledger()
+    def _merge_provider(self, stored: Any) -> Dict[str, Any]:
+        entry = empty_provider_ledger()
         if not isinstance(stored, dict):
-            return ledger
-        for name in TOKEN_FIELDS:
-            ledger[name] = _int(stored.get(name))
-        ledger["runs"] = _int(stored.get("runs"))
+            return entry
+        raw = stored.get("counters") if isinstance(stored.get("counters"), dict) else {}
+        for name in COUNTER_FIELDS:
+            entry["counters"][name] = _int(raw.get(name))
+        entry["counters"]["runs"] = _int(raw.get("runs"))
         history = stored.get("runs_history")
         if isinstance(history, list):
-            ledger["runs_history"] = [
+            entry["runs_history"] = [
                 item for item in history if isinstance(item, dict)
             ][-RUNS_KEPT:]
-        ledger["updated_at"] = str(stored.get("updated_at") or "")
+        entry["updated_at"] = str(stored.get("updated_at") or "")
+        return entry
+
+    def _provider_ledger(
+        self, ledger: Dict[str, Any], provider: str
+    ) -> Dict[str, Any]:
+        providers = ledger.setdefault("providers", {})
+        raw = providers.get(provider)
+        if not isinstance(raw, dict):
+            raw = empty_provider_ledger()
+            providers[provider] = raw
+        if not isinstance(raw.get("counters"), dict):
+            raw["counters"] = empty_counters()
+        counters = raw["counters"]
+        for name in COUNTER_FIELDS:
+            counters[name] = _int(counters.get(name))
+        counters["runs"] = _int(counters.get("runs"))
+        if not isinstance(raw.get("runs_history"), list):
+            raw["runs_history"] = []
+        if not isinstance(raw.get("updated_at"), str):
+            raw["updated_at"] = ""
+        return raw
+
+    def _ensure_ledger(self, ledger: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(ledger, dict):
+            ledger = empty_ledger()
+        ledger["version"] = LEDGER_VERSION
+        if not isinstance(ledger.get("providers"), dict):
+            ledger["providers"] = {}
+        for name in PROVIDER_ORDER:
+            self._provider_ledger(ledger, name)
+        if not isinstance(ledger.get("updated_at"), str):
+            ledger["updated_at"] = ""
         return ledger
+
+    def _migrate(self, stored: Dict[str, Any]) -> Dict[str, Any]:
+        if isinstance(stored.get("providers"), dict):
+            ledger = empty_ledger()
+            for name in PROVIDER_ORDER:
+                raw = stored["providers"].get(name)
+                if isinstance(raw, dict):
+                    ledger["providers"][name] = self._merge_provider(raw)
+            ledger["updated_at"] = str(stored.get("updated_at") or "")
+            return self._ensure_ledger(ledger)
+        # v1 was one flat DeepSeek ledger: prompt_cache_hit_tokens was cached.
+        legacy = empty_provider_ledger()
+        counters = legacy["counters"]
+        counters["prompt_tokens"] = _int(stored.get("prompt_tokens"))
+        counters["completion_tokens"] = _int(stored.get("completion_tokens"))
+        counters["total_tokens"] = _int(stored.get("total_tokens"))
+        counters["reasoning_tokens"] = _int(stored.get("reasoning_tokens"))
+        counters["cached_tokens"] = _int(stored.get("cache_hit_tokens"))
+        counters["cache_miss_tokens"] = _int(stored.get("cache_miss_tokens"))
+        counters["searches"] = _int(stored.get("searches"))
+        counters["fetches"] = _int(stored.get("fetches"))
+        counters["image_searches"] = _int(stored.get("image_searches"))
+        counters["runs"] = _int(stored.get("runs"))
+        history = stored.get("runs_history")
+        if isinstance(history, list):
+            legacy["runs_history"] = [
+                item for item in history if isinstance(item, dict)
+            ][-RUNS_KEPT:]
+        legacy["updated_at"] = str(stored.get("updated_at") or "")
+        ledger = empty_ledger()
+        ledger["providers"][DEEPSEEK] = legacy
+        ledger["updated_at"] = str(stored.get("updated_at") or "")
+        return self._ensure_ledger(ledger)
 
     async def _load(self) -> Dict[str, Any]:
         stored = await self.cache.get_json(self.settings.redis_prefix + LEDGER_KEY)
         if not isinstance(stored, dict):
-            return self._memory
-        ledger = self._merge(stored)
+            return self._ensure_ledger(self._memory)
+        ledger = self._migrate(stored)
         self._memory = ledger
         return ledger
 
@@ -295,206 +260,814 @@ class FreeTokenAgent:
             ttl=self.settings.exact_cache_ttl * 30,
         )
 
-    async def snapshot(self) -> Dict[str, Any]:
-        """The section as the page reads it: exact totals and recent runs."""
+    async def _record_attempt(
+        self, result: ProviderResult, prompt: str, language: str, kind: str
+    ) -> bool:
+        """Add one billed (or successful) provider call to its provider ledger."""
+        async with self._lock:
+            ledger = await self._load()
+            entry = self._provider_ledger(ledger, result.provider)
+            counters = entry["counters"]
+            usage = result.usage if isinstance(result.usage, dict) else {}
+            for name in COUNTER_FIELDS:
+                counters[name] = _int(counters.get(name)) + _int(usage.get(name))
+            counters["runs"] = _int(counters.get("runs")) + 1
+            history = list(entry.get("runs_history") or [])
+            history.append(
+                {
+                    "at": _now(),
+                    "kind": kind,
+                    "provider": result.provider,
+                    "model": result.model,
+                    "language": language,
+                    "ok": bool(result.ok),
+                    "error": str(result.error or "")[:300],
+                    "error_class": str(result.error_class or ""),
+                    "elapsed_ms": int(result.elapsed_ms),
+                    "usage": {name: _int(usage.get(name)) for name in USAGE_FIELDS},
+                    "extra": {name: _int(usage.get(name)) for name in EXTRA_FIELDS},
+                    "visible_chars": int(result.visible_chars),
+                    "reasoning_only": bool(result.reasoning_only),
+                    "finish_reason": str(result.finish_reason or ""),
+                    "prompt": prompt[:1200],
+                    "answer": result.answer,
+                    "trace": result.trace,
+                }
+            )
+            entry["runs_history"] = history[-RUNS_KEPT:]
+            entry["updated_at"] = _now()
+            await self._save(ledger)
+            return True
+
+    async def usage_summary(self) -> Dict[str, Any]:
+        """Exact usage per provider: live counters, imported baseline, total."""
         ledger = await self._load()
+        providers: Dict[str, Any] = {}
+        live_totals = _empty_usage()
+        baseline_totals = _empty_usage()
+        total_totals = _empty_usage()
+        for name in PROVIDER_ORDER:
+            provider = self.providers[name]
+            entry = self._provider_ledger(ledger, name)
+            counters = entry["counters"]
+            live = {field: _int(counters.get(field)) for field in USAGE_FIELDS}
+            baseline = nvidia_baseline() if name == NVIDIA else _empty_usage()
+            total = {field: live[field] + baseline[field] for field in USAGE_FIELDS}
+            providers[name] = {
+                "id": provider.source_id,
+                "provider": name,
+                "title": provider.title,
+                "configured": provider.configured,
+                "model": provider.default_model(),
+                "runs": _int(counters.get("runs")),
+                "usage": {"live": live, "baseline": baseline, "total": total},
+                "extra": {field: _int(counters.get(field)) for field in EXTRA_FIELDS},
+                "runs_history": list(entry.get("runs_history") or []),
+                "updated_at": str(entry.get("updated_at") or ""),
+            }
+            for field in USAGE_FIELDS:
+                live_totals[field] += live[field]
+                baseline_totals[field] += baseline[field]
+                total_totals[field] += total[field]
+        return {
+            "providers": providers,
+            "totals": {
+                "live": live_totals,
+                "baseline": baseline_totals,
+                "total": total_totals,
+            },
+            "updated_at": str(ledger.get("updated_at") or ""),
+        }
+
+    # -- snapshot --------------------------------------------------------
+    async def snapshot(self) -> Dict[str, Any]:
+        """The admin dashboard data: every provider's real health and usage."""
+        summary = await self.usage_summary()
+        state = await self.health.load()
+        nvidia_bucket = self.health.provider_bucket(state, NVIDIA)
+        nvidia_models = nvidia_bucket.get("models") or {}
+        active_models: List[Dict[str, Any]] = []
+        for spec in NVIDIA_ACTIVE_MODELS:
+            model = spec["model"]
+            entry = nvidia_models.get(model) or self.health.default_entry(NVIDIA, model)
+            active_models.append(
+                {
+                    "model": model,
+                    "capabilities": dict(spec["capabilities"]),
+                    "baseline": dict(spec["baseline"]),
+                    "health": entry,
+                }
+            )
+        diagnostic_models: List[Dict[str, Any]] = []
+        for spec in NVIDIA_DIAGNOSTIC_MODELS:
+            model = spec["model"]
+            entry = nvidia_models.get(model) or self.health.default_entry(NVIDIA, model)
+            diagnostic_models.append(
+                {
+                    "model": model,
+                    "failure_class": spec["failure_class"],
+                    "failure_status": spec["failure_status"],
+                    "failure_note": spec["failure_note"],
+                    "health": entry,
+                }
+            )
+        sources: List[Dict[str, Any]] = []
+        for name in PROVIDER_ORDER:
+            prov = summary["providers"][name]
+            bucket = self.health.provider_bucket(state, name)
+            sources.append(
+                {
+                    "id": prov["id"],
+                    "provider": name,
+                    "title": prov["title"],
+                    "configured": prov["configured"],
+                    "model": prov["model"],
+                    "health": {
+                        "last_error_class": str(bucket.get("last_error_class") or ""),
+                        "last_error_at": str(bucket.get("last_error_at") or ""),
+                        "circuit_open_until": float(
+                            bucket.get("circuit_open_until") or 0.0
+                        ),
+                        "last_discovery_at": str(
+                            bucket.get("last_discovery_at") or ""
+                        ),
+                        "listed_count": _int(bucket.get("listed_count")),
+                        "discovery_error": str(bucket.get("discovery_error") or ""),
+                    },
+                    "usage": prov["usage"],
+                    "extra": prov["extra"],
+                    "runs": prov["runs"],
+                    "runs_history": prov["runs_history"],
+                    "balance": bucket.get("balance")
+                    if isinstance(bucket.get("balance"), dict)
+                    else None,
+                    "balance_checked_at": str(bucket.get("balance_checked_at") or ""),
+                    "balance_note": str(bucket.get("balance_note") or ""),
+                    "updated_at": prov["updated_at"],
+                }
+            )
         return {
             "ok": True,
             "section": SECTION_NAME,
             "section_en": SECTION_NAME_EN,
-            "configured": self.configured,
-            "model": self.model,
             "prompt": self.prompt,
             "language": "fa",
             "email": self.email,
-            "totals": self._totals(ledger),
-            "runs_total": _int(ledger.get("runs")),
-            "runs": list(ledger.get("runs_history") or []),
-            "updated_at": str(ledger.get("updated_at") or ""),
+            "tasks": list(NVIDIA_TASKS),
+            "sources": sources,
+            "totals": summary["totals"],
+            "nvidia": {
+                "baseline": {
+                    **nvidia_baseline(),
+                    "measured_at": NVIDIA_VERIFIED_AT,
+                    "test": NVIDIA_VERIFIED_TEST,
+                    "note": NVIDIA_BASELINE_NOTE,
+                },
+                "active_models": active_models,
+                "diagnostic_models": diagnostic_models,
+                "active_count": len(NVIDIA_ACTIVE_MODELS),
+                "diagnostic_count": len(NVIDIA_DIAGNOSTIC_MODELS),
+                "discovery": {
+                    "last_check_at": str(nvidia_bucket.get("last_discovery_at") or ""),
+                    "listed_count": _int(nvidia_bucket.get("listed_count")),
+                    "listed_models": list(nvidia_bucket.get("listed_models") or []),
+                    "error": str(nvidia_bucket.get("discovery_error") or ""),
+                },
+                "revalidation": {
+                    "enabled": bool(self.settings.nvidia_revalidation_enabled),
+                    "interval_s": float(self.settings.nvidia_revalidate_interval),
+                    "batch": int(self.settings.nvidia_revalidate_batch),
+                    "state": state.get("revalidation") or {},
+                },
+            },
+            "revalidation": state.get("revalidation") or {},
+            "updated_at": summary["updated_at"],
             "note": (
-                "هر عدد از فیلد usage پاسخ خود DeepSeek می‌آید و فقط با عدد صحیح جمع "
-                "می‌شود؛ عدد تخمینی در این بخش ثبت نمی‌شود."
+                "اعداد «زنده» از فیلد usage پاسخ واقعی هر ارائه‌دهنده می‌آیند و فقط با "
+                "عدد صحیح جمع می‌شوند؛ «پایه» اندازه‌گیری تاریخی تست ۲۰۲۶-۱۲-۲۲ است، نه "
+                "موجودی یا اعتبار رایگان باقی‌مانده؛ cached زیرمجموعهٔ prompt و "
+                "reasoning زیرمجموعهٔ completion است و دوباره جمع نمی‌شود."
             ),
         }
 
-    # -- the agent -------------------------------------------------------
+    async def health_summary(self) -> Dict[str, Any]:
+        """A short health view for /health (never holds key values)."""
+        state = await self.health.load()
+        sources: List[Dict[str, Any]] = []
+        for name in PROVIDER_ORDER:
+            provider = self.providers[name]
+            bucket = self.health.provider_bucket(state, name)
+            models_state = bucket.get("models") or {}
+            if name == NVIDIA:
+                active = [spec["model"] for spec in NVIDIA_ACTIVE_MODELS]
+            else:
+                active = [provider.default_model()]
+            counts = {"healthy": 0, "unverified": 0, "degraded": 0, "unavailable": 0}
+            for model in active:
+                entry = models_state.get(model) or self.health.default_entry(name, model)
+                status = str(entry.get("status") or "unverified")
+                if status in counts:
+                    counts[status] += 1
+            sources.append(
+                {
+                    "provider": name,
+                    "source_id": provider.source_id,
+                    "configured": provider.configured,
+                    "state": str(bucket.get("last_error_class") or "")
+                    or ("up" if provider.configured else "not_configured"),
+                    "models": counts,
+                    "last_discovery_at": str(bucket.get("last_discovery_at") or ""),
+                }
+            )
+        return {"sources": sources, "revalidation": state.get("revalidation") or {}}
+
+    # -- routing ---------------------------------------------------------
+    async def _plan(
+        self, want: str, preferred: Optional[str], task: str
+    ) -> Dict[str, Any]:
+        state = await self.health.load()
+        now = time.time()
+        candidates: List[Dict[str, Any]] = []
+        skipped: List[Dict[str, Any]] = []
+        providers_to_try = (
+            [want] if want in PROVIDER_ORDER else list(PROVIDER_ORDER)
+        )
+        preferred_provider = ""
+        if preferred:
+            preferred_provider = (
+                NVIDIA if nvidia_model_spec(preferred) is not None else DEEPSEEK
+            )
+        for pname in providers_to_try:
+            provider = self.providers[pname]
+            if not provider.configured:
+                skipped.append(
+                    {"provider": pname, "model": "", "reason": "not_configured"}
+                )
+                continue
+            if not self.health.provider_eligible(state, pname, now):
+                skipped.append(
+                    {
+                        "provider": pname,
+                        "model": "",
+                        "reason": "provider_circuit_open",
+                        "error_class": str(
+                            self.health.provider_bucket(state, pname).get(
+                                "last_error_class"
+                            )
+                            or ""
+                        ),
+                    }
+                )
+                continue
+            use_preferred = preferred if preferred_provider == pname else None
+            models = provider.routes(task, use_preferred)
+            if not models:
+                skipped.append(
+                    {
+                        "provider": pname,
+                        "model": "",
+                        "reason": f"no_model_for_task:{task}",
+                    }
+                )
+                continue
+            for model in models:
+                if use_preferred and model == use_preferred:
+                    # An explicitly named model is attempted once even when its
+                    # circuit is open: the caller asked for it by name.
+                    candidates.append(
+                        {"provider": pname, "model": model, "explicit": True}
+                    )
+                    continue
+                if self.health.eligible(state, pname, model, now):
+                    candidates.append(
+                        {"provider": pname, "model": model, "explicit": False}
+                    )
+                else:
+                    entry = self.health.peek(state, pname, model)
+                    skipped.append(
+                        {
+                            "provider": pname,
+                            "model": model,
+                            "reason": "circuit_open",
+                            "error_class": str(entry.get("error_class") or ""),
+                            "next_revalidation_at": float(
+                                entry.get("next_revalidation_at") or 0.0
+                            ),
+                        }
+                    )
+        return {"candidates": candidates, "skipped": skipped}
+
+    # -- the run ---------------------------------------------------------
     async def run(
         self,
         prompt: Optional[str] = None,
         language: Optional[str] = None,
+        provider: Optional[str] = None,
+        model: Optional[str] = None,
+        task: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        failover: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """One deep-search run of the newest DeepSeek model, with exact usage."""
+        """One routed request; every billed call is recorded exactly once."""
         started = time.perf_counter()
         text = collapse(prompt or "") or self.prompt
         lang = collapse(language or "")[:12] or "fa"
+        want = (provider or "").strip().lower() or "auto"
+        if want not in ("auto", DEEPSEEK, NVIDIA):
+            want = "auto"
+        wanted_task = (task or "chat").strip().lower()
+        if wanted_task not in NVIDIA_TASKS:
+            wanted_task = "chat"
+        preferred = collapse(model or "") or None
+        allow_failover = (
+            bool(self.settings.free_tokens_failover)
+            if failover is None
+            else bool(failover)
+        )
         base: Dict[str, Any] = {
             "section": SECTION_NAME,
             "section_en": SECTION_NAME_EN,
-            "model": self.model,
             "prompt": text[:6000],
             "language": lang,
+            "requested_provider": want,
+            "requested_model": preferred or "",
+            "task": wanted_task,
         }
-        if not self.key:
-            diagnostics.record("free_tokens.no_key", "AIGAMERIA_DEEPSEEK_API_KEY is empty")
+        plan = await self._plan(want, preferred, wanted_task)
+        candidates = list(plan["candidates"])
+        if not allow_failover:
+            candidates = candidates[:1]
+        candidates = candidates[: max(1, int(self.settings.nvidia_max_attempts))]
+        if not candidates:
+            configured = any(p.configured for p in self.providers.values())
+            error = "not_configured" if not configured else "no_healthy_model"
+            message = (
+                "کلید هیچ ارائه‌دهنده‌ای ثبت نشده است. AIGAMERIA_DEEPSEEK_API_KEY یا "
+                "AIGAMERIA_NVIDIA_API_KEY را روی سرور تنظیم کنید."
+                if error == "not_configured"
+                else "هیچ مدل سالمی برای این درخواست پیدا نشد (مدار مدل‌ها باز است)."
+            )
+            diagnostics.record(
+                "free_tokens.no_candidate", f"{error}: {plan['skipped']}"
+            )
+            summary = await self.usage_summary()
             return {
                 "ok": False,
-                "error": "no_key",
-                "message": (
-                    "کلید DeepSeek ثبت نشده است. AIGAMERIA_DEEPSEEK_API_KEY را روی سرور "
-                    "(فایل .env یا متغیر محیطی) تنظیم کنید تا شمارش دقیق توکن‌ها شروع شود."
-                ),
+                "error": error,
+                "message": message,
+                "provider": "",
+                "model": "",
+                "attempts": [],
+                "skipped": plan["skipped"],
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                "recorded": False,
+                "usage": _empty_usage(),
+                "totals": summary["totals"],
                 **base,
             }
 
-        payload = {
-            "model": self.model,
-            "thinking": {"type": "enabled"},
-            "tools": [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}],
-            "messages": [
-                {"role": "system", "content": SYSTEM_INSTRUCTION},
-                {"role": "user", "content": text},
-            ],
-            "max_tokens": max(256, int(self.settings.deepseek_max_tokens)),
-            "stream": False,
-        }
-        headers = {
-            "Authorization": f"Bearer {self.key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-        }
-        url = self.settings.deepseek_base.rstrip("/") + "/chat/completions"
-        try:
-            response = await self.client.post(
-                url,
-                json=payload,
-                headers=headers,
-                timeout=httpx.Timeout(float(self.settings.deepseek_timeout), connect=10.0),
+        attempts: List[Dict[str, Any]] = []
+        winner: Optional[ProviderResult] = None
+        for index, cand in enumerate(candidates):
+            pname = str(cand["provider"])
+            mname = str(cand["model"])
+            prov = self.providers[pname]
+            res = await prov.complete(
+                model=mname,
+                prompt=text,
+                language=lang,
+                max_tokens=max_tokens,
             )
-        except Exception as exc:  # noqa: BLE001
-            diagnostics.record("free_tokens.failed", exc)
-            return {
-                "ok": False,
-                "error": "network",
-                "message": str(exc)[:400],
-                "elapsed_ms": int((time.perf_counter() - started) * 1000),
-                **base,
+            attempt = {
+                "attempt": index + 1,
+                "explicit": bool(cand.get("explicit")),
+                **res.to_dict(),
             }
-        elapsed_ms = int((time.perf_counter() - started) * 1000)
-
-        try:
-            data = response.json()
-        except Exception:  # noqa: BLE001
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        usage = exact_usage(data.get("usage") or {})
-        error_obj = data.get("error") if isinstance(data.get("error"), dict) else {}
-        choices = data.get("choices") if isinstance(data.get("choices"), list) else []
-        message: Dict[str, Any] = {}
-        if choices and isinstance(choices[0], dict) and isinstance(choices[0].get("message"), dict):
-            message = choices[0]["message"]
-        answer_text = str(message.get("content") or "").strip()
-        trace = tool_trace(data)
-        parsed = extract_json(answer_text) if answer_text else None
-        answer = (
-            parsed
-            if isinstance(parsed, dict)
-            else ({"summary": answer_text[:6000]} if answer_text else {})
-        )
-        ok = 200 <= response.status_code < 300 and bool(answer_text) and not error_obj
-        error_text = ""
-        if response.status_code >= 400:
-            error_text = str(
-                error_obj.get("message") or response.text[:300] or f"HTTP {response.status_code}"
+            billed = any(
+                _int(res.usage.get(name)) > 0
+                for name in ("prompt_tokens", "completion_tokens", "total_tokens")
             )
-            diagnostics.record("free_tokens.http", f"{response.status_code}: {error_text}")
-        elif error_obj:
-            error_text = str(error_obj.get("message") or "generation failed")
-            diagnostics.record("free_tokens.error", error_text)
-
-        billed = (
-            usage["total_tokens"] > 0
-            or usage["prompt_tokens"] > 0
-            or usage["completion_tokens"] > 0
-        )
-        totals: Dict[str, int] = {}
-        recorded = False
-        async with self._lock:
-            ledger = await self._load()
-            if billed or ok:
-                for name in TOKEN_FIELDS:
-                    ledger[name] = _int(ledger.get(name)) + usage[name]
-                ledger["runs"] = _int(ledger.get("runs")) + 1
-                history = list(ledger.get("runs_history") or [])
-                history.append(
-                    {
-                        "at": _now(),
-                        "model": self.model,
-                        "language": lang,
-                        "ok": ok,
-                        "error": "" if ok else error_text[:300],
-                        "elapsed_ms": elapsed_ms,
-                        "usage": usage,
-                        "trace": trace,
-                        "prompt": text[:1500],
-                        "answer": answer,
-                    }
+            recorded = False
+            if billed or res.ok:
+                recorded = await self._record_attempt(res, text, lang, kind="run")
+            attempt["recorded"] = recorded
+            attempts.append(attempt)
+            if res.ok:
+                await self.health.record_success(pname, mname, res.elapsed_ms)
+                winner = res
+                break
+            if res.error_class and res.error_class not in REQUEST_CLASSES:
+                await self.health.record_failure(
+                    pname, mname, res.error_class, res.status, res.error
                 )
-                ledger["runs_history"] = history[-RUNS_KEPT:]
-                await self._save(ledger)
-                recorded = True
-            totals = self._totals(ledger)
+            diagnostics.record(
+                "free_tokens.attempt",
+                f"{pname}/{mname} {res.error_class or res.status}: {res.error[:160]}",
+            )
+            if res.error_class in REQUEST_CLASSES:
+                break
 
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        summary = await self.usage_summary()
+        if winner is None:
+            last = attempts[-1] if attempts else {}
+            used = _empty_usage()
+            for item in attempts:
+                item_usage = (
+                    item.get("usage") if isinstance(item.get("usage"), dict) else {}
+                )
+                for name in USAGE_FIELDS:
+                    used[name] += _int(item_usage.get(name))
+            return {
+                "ok": False,
+                "error": str(last.get("error_class") or "failed"),
+                "message": str(last.get("error") or "all candidate models failed"),
+                "provider": str(last.get("provider") or ""),
+                "model": str(last.get("model") or ""),
+                "attempts": attempts,
+                "skipped": plan["skipped"],
+                "elapsed_ms": elapsed_ms,
+                "recorded": any(bool(item.get("recorded")) for item in attempts),
+                "usage": used,
+                "totals": summary["totals"],
+                "provider_usage": summary["providers"]
+                .get(str(last.get("provider") or ""), {})
+                .get("usage", {}),
+                **base,
+            }
+        failover_from = [
+            f"{item.get('provider')}:{item.get('model')}" for item in attempts[:-1]
+        ]
+        provider_usage = summary["providers"].get(winner.provider, {}).get("usage", {})
         return {
-            "ok": ok,
-            "error": "" if ok else (error_text or "failed"),
-            "message": error_text,
-            "status": response.status_code,
+            "ok": True,
+            "provider": winner.provider,
+            "model": winner.model,
+            "attempts": attempts,
+            "failover_from": failover_from,
+            "skipped": plan["skipped"],
             "elapsed_ms": elapsed_ms,
-            "usage": usage,
-            "totals": totals,
-            "recorded": recorded,
-            "trace": trace,
-            "answer": answer,
-            "text": answer_text[:8000],
+            "recorded": any(bool(item.get("recorded")) for item in attempts),
+            "usage": {
+                name: _int((winner.usage or {}).get(name)) for name in USAGE_FIELDS
+            },
+            "extra": {
+                name: _int((winner.usage or {}).get(name)) for name in EXTRA_FIELDS
+            },
+            "totals": summary["totals"],
+            "provider_usage": provider_usage,
+            "answer": winner.answer,
+            "text": winner.visible_text,
+            "visible_chars": winner.visible_chars,
+            "reasoning_only": winner.reasoning_only,
+            "finish_reason": winner.finish_reason,
+            "trace": winner.trace,
             **base,
         }
 
+    # -- live availability check -----------------------------------------
+    async def check_live(self) -> Dict[str, Any]:
+        """Live availability check now: GET /models (+ DeepSeek balance)."""
+        results: List[Dict[str, Any]] = []
+        for name in PROVIDER_ORDER:
+            provider = self.providers[name]
+            if not provider.configured:
+                results.append(
+                    {
+                        "provider": name,
+                        "configured": False,
+                        "ok": False,
+                        "error": "not_configured",
+                    }
+                )
+                continue
+            discovery = await provider.discover()
+            await self.health.record_discovery(
+                name,
+                discovery.get("models") or [],
+                str(discovery.get("error_class") or ""),
+                str(discovery.get("error") or ""),
+                _int(discovery.get("status")),
+            )
+            balance, note = await provider.balance()
+            await self.health.record_balance(name, balance, note)
+            results.append(
+                {
+                    "provider": name,
+                    "configured": True,
+                    "ok": bool(discovery.get("ok")),
+                    "status": _int(discovery.get("status")),
+                    "listed": _int(discovery.get("count")),
+                    "error_class": str(discovery.get("error_class") or ""),
+                    "error": str(discovery.get("error") or ""),
+                    "balance": balance,
+                    "balance_note": note,
+                    "checked_at": _now(),
+                }
+            )
+        configured = [item for item in results if item.get("configured")]
+        return {
+            "ok": bool(configured) and all(item.get("ok") for item in configured),
+            "at": _now(),
+            "results": results,
+        }
+
+    # -- NVIDIA live verification ----------------------------------------
+    async def verify_nvidia(self) -> Dict[str, Any]:
+        """Real HTTP acceptance run of NVIDIA: auth, discovery, one call per active model."""
+        provider = self.providers[NVIDIA]
+        if not provider.configured:
+            return {
+                "ok": False,
+                "error": "not_configured",
+                "message": (
+                    "کلید NVIDIA ثبت نشده است. AIGAMERIA_NVIDIA_API_KEY را روی سرور "
+                    "(فایل .env یا متغیر محیطی) تنظیم کنید."
+                ),
+            }
+        started = time.perf_counter()
+        discovery = await provider.discover()
+        await self.health.record_discovery(
+            NVIDIA,
+            discovery.get("models") or [],
+            str(discovery.get("error_class") or ""),
+            str(discovery.get("error") or ""),
+            _int(discovery.get("status")),
+        )
+        checks: List[Dict[str, Any]] = [
+            {
+                "check": "authentication + model discovery",
+                "ok": bool(discovery.get("ok")),
+                "status": _int(discovery.get("status")),
+                "listed": _int(discovery.get("count")),
+                "error_class": str(discovery.get("error_class") or ""),
+                "error": str(discovery.get("error") or ""),
+            }
+        ]
+        listed = discovery.get("models") or []
+        listed_active = [
+            spec["model"]
+            for spec in NVIDIA_ACTIVE_MODELS
+            if spec["model"] in listed
+        ]
+        checks.append(
+            {
+                "check": "all 7 active models listed",
+                "ok": len(listed_active) == len(NVIDIA_ACTIVE_MODELS),
+                "listed_active": len(listed_active),
+            }
+        )
+        models_report: List[Dict[str, Any]] = []
+        for spec in NVIDIA_ACTIVE_MODELS:
+            model = spec["model"]
+            res = await provider.complete(
+                model=model,
+                prompt=NVIDIA_VERIFY_PROMPT,
+                language="en",
+                max_tokens=64,
+                timeout=self.settings.nvidia_verify_timeout,
+            )
+            usage = res.usage if isinstance(res.usage, dict) else parse_usage(NVIDIA, {})
+            billed = any(
+                _int(usage.get(name)) > 0
+                for name in ("prompt_tokens", "completion_tokens", "total_tokens")
+            )
+            recorded = False
+            if billed or res.ok:
+                recorded = await self._record_attempt(
+                    res, NVIDIA_VERIFY_PROMPT, "en", kind="verify"
+                )
+            if res.ok:
+                await self.health.record_success(NVIDIA, model, res.elapsed_ms)
+            elif res.error_class:
+                await self.health.record_failure(
+                    NVIDIA, model, res.error_class, res.status, res.error
+                )
+            invariants = {
+                "total_is_prompt_plus_completion": _int(usage.get("total_tokens"))
+                == _int(usage.get("prompt_tokens"))
+                + _int(usage.get("completion_tokens")),
+                "reasoning_within_completion": _int(usage.get("reasoning_tokens"))
+                <= _int(usage.get("completion_tokens")),
+                "cached_within_prompt": _int(usage.get("cached_tokens"))
+                <= _int(usage.get("prompt_tokens")),
+                "reasoning_not_visible": (not res.reasoning_only)
+                or not res.visible_text,
+            }
+            checks.append(
+                {
+                    "check": f"model {model}",
+                    "ok": bool(res.ok) and all(invariants.values()),
+                    "status": res.status,
+                    "error_class": res.error_class,
+                    "error": res.error,
+                    "usage": {name: _int(usage.get(name)) for name in USAGE_FIELDS},
+                }
+            )
+            models_report.append(
+                {
+                    "model": model,
+                    "ok": bool(res.ok),
+                    "status": res.status,
+                    "error_class": res.error_class,
+                    "error": res.error,
+                    "usage": {name: _int(usage.get(name)) for name in USAGE_FIELDS},
+                    "reasoning_only": bool(res.reasoning_only),
+                    "visible_chars": int(res.visible_chars),
+                    "finish_reason": res.finish_reason,
+                    "elapsed_ms": int(res.elapsed_ms),
+                    "recorded": recorded,
+                    "invariants": invariants,
+                    "capabilities": dict(spec["capabilities"]),
+                    "baseline": dict(spec["baseline"]),
+                }
+            )
+        ok = all(bool(item.get("ok")) for item in checks)
+        summary = await self.usage_summary()
+        return {
+            "ok": ok,
+            "finished_at": _now(),
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            "checks": checks,
+            "models": models_report,
+            "totals": summary["totals"],
+            "nvidia_usage": summary["providers"].get(NVIDIA, {}).get("usage", {}),
+            "note": (
+                "هر درخواست واقعی بود و usage دقیق آن در دفترکل NVIDIA ثبت شد؛ "
+                "«پایه» جدا از این اجرای زنده گزارش می‌شود."
+            ),
+        }
+
+    # -- background revalidation -----------------------------------------
+    async def revalidate(self, limit: Optional[int] = None) -> Dict[str, Any]:
+        """One bounded revalidation tick: discovery + at most N due probes."""
+        provider = self.providers[NVIDIA]
+        if not provider.configured:
+            return {"ok": False, "error": "not_configured", "at": _now()}
+        started = time.perf_counter()
+        batch = max(1, int(limit or self.settings.nvidia_revalidate_batch))
+        discovery = await provider.discover()
+        await self.health.record_discovery(
+            NVIDIA,
+            discovery.get("models") or [],
+            str(discovery.get("error_class") or ""),
+            str(discovery.get("error") or ""),
+            _int(discovery.get("status")),
+        )
+        probes: List[Dict[str, Any]] = []
+        if discovery.get("ok"):
+            state = await self.health.load()
+            now = time.time()
+            due: List[Any] = []
+            for spec in list(NVIDIA_ACTIVE_MODELS) + list(NVIDIA_DIAGNOSTIC_MODELS):
+                model = spec["model"]
+                entry = self.health.peek(state, NVIDIA, model)
+                if (
+                    entry.get("status") == "healthy"
+                    and entry.get("group") == "active"
+                ):
+                    continue
+                if float(entry.get("next_revalidation_at") or 0.0) > now:
+                    continue
+                due.append((float(entry.get("next_revalidation_at") or 0.0), model))
+            due.sort()
+            for _, model in due[:batch]:
+                res = await provider.complete(
+                    model=model,
+                    prompt=NVIDIA_VERIFY_PROMPT,
+                    language="en",
+                    max_tokens=16,
+                    timeout=self.settings.nvidia_probe_timeout,
+                )
+                usage = res.usage if isinstance(res.usage, dict) else parse_usage(NVIDIA, {})
+                recorded = False
+                if _int(usage.get("total_tokens")) > 0 or res.ok:
+                    recorded = await self._record_attempt(
+                        res, NVIDIA_VERIFY_PROMPT, "en", kind="revalidation"
+                    )
+                if res.ok:
+                    await self.health.record_success(NVIDIA, model, res.elapsed_ms)
+                elif res.error_class:
+                    await self.health.record_failure(
+                        NVIDIA, model, res.error_class, res.status, res.error
+                    )
+                probes.append(
+                    {
+                        "model": model,
+                        "ok": bool(res.ok),
+                        "status": res.status,
+                        "error_class": res.error_class,
+                        "error": res.error,
+                        "usage": {name: _int(usage.get(name)) for name in USAGE_FIELDS},
+                        "elapsed_ms": int(res.elapsed_ms),
+                        "recorded": recorded,
+                    }
+                )
+        report = {
+            "ok": True,
+            "at": _now(),
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            "discovery": {
+                "ok": bool(discovery.get("ok")),
+                "status": _int(discovery.get("status")),
+                "listed": _int(discovery.get("count")),
+                "error": str(discovery.get("error") or ""),
+            },
+            "probes": probes,
+            "batch": batch,
+        }
+        await self.health.record_revalidation(report)
+        return report
+
+    def start_background(self) -> None:
+        if not bool(self.settings.nvidia_revalidation_enabled):
+            return
+        if self._task is not None and not self._task.done():
+            return
+        self._task = asyncio.create_task(self._background_loop())
+
+    async def stop_background(self) -> None:
+        task = self._task
+        self._task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _background_loop(self) -> None:
+        interval = max(60.0, float(self.settings.nvidia_revalidate_interval))
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                if not self.providers[NVIDIA].configured:
+                    continue
+                await self.revalidate()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("free tokens revalidation tick failed: %s", exc)
+                diagnostics.record("free_tokens.revalidation", exc)
+
     # -- the report email ------------------------------------------------
     async def email_report(self, to: Optional[str] = None) -> Dict[str, Any]:
-        """A ready email draft with the exact token totals. Nothing is sent."""
-        ledger = await self._load()
-        totals = self._totals(ledger)
+        """A ready email draft with the exact per-provider totals. Nothing is sent."""
+        summary = await self.usage_summary()
+        totals = summary["totals"]
         target = collapse(to or "") or self.email
-        subject = f"{SECTION_NAME} — {totals['total_tokens']:,} توکن"
+        subject = (
+            f"{SECTION_NAME} — {totals['total']['total_tokens']:,} توکن "
+            f"(زنده {totals['live']['total_tokens']:,} + پایه {totals['baseline']['total_tokens']:,})"
+        )
         lines = [
             f"{SECTION_NAME} ({SECTION_NAME_EN})",
             f"زمان گزارش (UTC): {_now()}",
-            f"مدل: {self.model}",
-            f"تعداد اجراها: {totals['runs']:,}",
             "",
-            "توکن‌های دقیق بدست‌آمده از DeepSeek:",
-            f"  کل: {totals['total_tokens']:,}",
-            f"  ورودی (prompt): {totals['prompt_tokens']:,}",
-            f"  خروجی (completion): {totals['completion_tokens']:,}",
-            f"  ورودی از کش: {totals['cache_hit_tokens']:,}",
-            f"  ورودی بدون کش: {totals['cache_miss_tokens']:,}",
-            f"  توکن‌های فکر (thinking): {totals['reasoning_tokens']:,}",
-            f"  جستجوهای وب: {totals['searches']:,}",
-            f"  صفحه‌های خوانده‌شده: {totals['fetches']:,}",
+            "جمع همهٔ منابع (زنده + پایه):",
+            f"  total: {totals['total']['total_tokens']:,}"
+            f" = prompt {totals['total']['prompt_tokens']:,} + completion {totals['total']['completion_tokens']:,}",
+            f"  reasoning (زیرمجموعهٔ completion): {totals['total']['reasoning_tokens']:,}",
+            f"  cached (زیرمجموعهٔ prompt): {totals['total']['cached_tokens']:,}",
+            f"  live: {totals['live']['total_tokens']:,} | baseline: {totals['baseline']['total_tokens']:,}",
             "",
         ]
-        history = list(ledger.get("runs_history") or [])[-5:]
+        for name in PROVIDER_ORDER:
+            prov = summary["providers"][name]
+            usage = prov["usage"]
+            live = usage["live"]
+            baseline = usage["baseline"]
+            lines.extend(
+                [
+                    f"[{prov['id']}] {prov['title']} ({name}) — configured: "
+                    f"{'yes' if prov['configured'] else 'no'}",
+                    f"  live total: {live['total_tokens']:,} | baseline: {baseline['total_tokens']:,}",
+                    f"  live prompt: {live['prompt_tokens']:,} | completion: {live['completion_tokens']:,}"
+                    f" | reasoning: {live['reasoning_tokens']:,} | cached: {live['cached_tokens']:,}",
+                    f"  runs: {prov['runs']:,}",
+                    "",
+                ]
+            )
+        history = (
+            (summary["providers"].get(NVIDIA, {}) or {}).get("runs_history") or []
+        )
         if history:
-            lines.append("آخرین اجراها:")
-            for item in reversed(history):
-                item_usage = item.get("usage") if isinstance(item.get("usage"), dict) else {}
+            lines.append("آخرین اجراهای NVIDIA:")
+            for item in reversed(history[-5:]):
+                item_usage = (
+                    item.get("usage") if isinstance(item.get("usage"), dict) else {}
+                )
                 verdict = "OK" if item.get("ok") else "FAILED"
                 lines.append(
-                    f"- {item.get('at', '')} | {_int(item_usage.get('total_tokens')):,} توکن"
-                    f" | {_int(item.get('elapsed_ms'))} ms | {verdict}"
+                    f"- {item.get('at', '')} | {item.get('model', '')} | "
+                    f"{_int(item_usage.get('total_tokens')):,} توکن | "
+                    f"{_int(item.get('elapsed_ms'))} ms | {verdict}"
                 )
+            lines.append("")
+        lines.append(NVIDIA_BASELINE_NOTE)
         body = "\n".join(lines)
         mailto = f"mailto:{target}?subject={quote(subject)}&body={quote(body)}"
         return {

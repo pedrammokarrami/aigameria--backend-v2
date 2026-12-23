@@ -24,6 +24,37 @@ docs describe (search, open_page, find_in_page); it is not billed per search,
 only the model tokens are. The ledger of exact counts lives in
 `aigameria_adk:free_tokens:ledger`.
 
+## Free Tokens Repository source #2 (NVIDIA)
+
+The same section now has a second source, `app/token_providers.py`:
+
+| What | Value |
+|---|---|
+| Base | `https://integrate.api.nvidia.com` (`AIGAMERIA_NVIDIA_BASE`) |
+| Discovery | `GET /v1/models` (33 models were listed on 2026-12-22) |
+| Chat | `POST /chat/completions`, non-streaming only (verified) |
+| Key | `AIGAMERIA_NVIDIA_API_KEY` (or `NVIDIA_API_KEY`), empty by default |
+| Active models | 7 verified models (see `NVIDIA_ACTIVE_MODELS`) |
+| Diagnostic registry | the other 26 listed models (never auto-routed) |
+| Usage | `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens` |
+| Baseline | prompt 193 · completion 98 · reasoning 92 · cached 48 · total 291 (historical measurements, NOT quota) |
+
+The verification on 2026-12-22 sent one non-streaming chat completion per
+listed model: `max_tokens=16`, `temperature=0`, prompt
+`Reply with the single word: ok`. The 7 active models answered HTTP 200 with
+usage; the 26 diagnostic ones failed as 11 account-level 404, 4 endpoint/path
+404, 3 degraded 400, 1 safety-screening 503 and 7 timeout (no response in
+12/60/45/30s, streaming included), and got no other endpoints tried except
+`/v1/embeddings` for the five embed models (404 account or 400 degraded).
+
+Verified capabilities only: `chat` = true for the 7; `reasoning` = true for the
+6 whose test reported reasoning tokens (laguna reported 0); `visible_text` =
+`verified` for ultra and laguna, `empty_at_16_tokens` for the others;
+`streaming` and `vision` = `unverified`; `embeddings` = false. The other 26
+models keep their failure class in the diagnostic registry, and the background
+revalidation re-checks them only when their cooldown is over (discovery is a
+live `GET /v1/models` every tick == `AIGAMERIA_NVIDIA_REVALIDATE_INTERVAL`).
+
 ## The pool today
 
 Every call funnels through `app/router.py`, which tries the bridges in order and

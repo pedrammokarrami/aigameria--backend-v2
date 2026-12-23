@@ -97,10 +97,15 @@ class TranslateStringsResponse(BaseModel):
 
 
 class FreeTokensRequest(BaseModel):
-    """The Free Tokens Repository: one deep-search run of the DeepSeek agent."""
+    """The Free Tokens Repository: one routed run across the providers."""
 
     prompt: Optional[str] = Field(default=None, max_length=6000)
     language: Optional[str] = Field(default=None, max_length=12)
+    provider: Optional[str] = Field(default=None, max_length=24)  # auto | deepseek | nvidia
+    model: Optional[str] = Field(default=None, max_length=120)
+    task: Optional[str] = Field(default=None, max_length=24)  # chat | reasoning | visible
+    max_tokens: Optional[int] = Field(default=None, ge=16, le=8192)
+    failover: Optional[bool] = None
 
 
 class AskResponse(BaseModel):

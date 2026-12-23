@@ -106,6 +106,40 @@ class Settings(BaseSettings):
     free_tokens_prompt: str = ""
     free_tokens_email: str = "tokens@aigameria.com"
 
+    # ------------------------------------------------------------------
+    # Free Tokens Repository source #2: NVIDIA (integrate.api.nvidia.com,
+    # the build.nvidia.com OpenAI-compatible API).
+    #
+    # The visitor's own NVIDIA key (env AIGAMERIA_NVIDIA_API_KEY, or
+    # NVIDIA_API_KEY) turns source #2 on; empty = source #2 is not
+    # configured. Only the 7 models the 2026-12-22 verification test
+    # answered are active; the other 26 listed models stay in a separate
+    # diagnostic registry and are never auto-routed.
+    #
+    # Reliability: a failing model's circuit opens for a cooldown (doubling
+    # with consecutive transient failures, capped at the unavailable
+    # cooldown) and is skipped by routing until its revalidation is due;
+    # the background revalidation only probes models that are due, at most
+    # nvidia_revalidate_batch per tick, once per nvidia_revalidate_interval.
+    # ------------------------------------------------------------------
+    nvidia_api_key: str = ""
+    nvidia_base: str = "https://integrate.api.nvidia.com"
+    nvidia_timeout: float = 60.0
+    nvidia_probe_timeout: float = 25.0
+    nvidia_discovery_timeout: float = 20.0
+    nvidia_verify_timeout: float = 45.0
+    nvidia_max_tokens: int = 1024
+    nvidia_max_tokens_cap: int = 4096
+    nvidia_max_attempts: int = 3
+    nvidia_failure_threshold: int = 2
+    nvidia_cooldown_seconds: float = 1800.0
+    nvidia_unavailable_cooldown_seconds: float = 21600.0
+    nvidia_rate_limit_cooldown_seconds: float = 60.0
+    nvidia_revalidate_interval: float = 21600.0
+    nvidia_revalidate_batch: int = 3
+    nvidia_revalidation_enabled: bool = True
+    free_tokens_failover: bool = True
+
     cors_origins: str = "*"
 
     @property
