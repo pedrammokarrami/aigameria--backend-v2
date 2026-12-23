@@ -1241,6 +1241,21 @@ def test_admin_gate_checks_the_configured_token() -> None:
     assert _admin_problem(" s3cret-value ", configured) is None
 
 
+def test_the_github_secret_name_is_read_as_the_provider_key(monkeypatch: Any) -> None:
+    _clear_key_env(monkeypatch)
+    monkeypatch.setenv("NVIDIA_API_KEY", "ci-secret-value")
+
+    async def scenario(settings: Settings) -> Any:
+        async with httpx.AsyncClient() as client:
+            return NvidiaProvider(settings, client).key
+
+    assert asyncio.run(scenario(_settings())) == "ci-secret-value"
+    # the server's own AIGAMERIA_NVIDIA_API_KEY takes precedence
+    monkeypatch.setenv("AIGAMERIA_NVIDIA_API_KEY", "server-key-value")
+    from_env = Settings(_env_file=None, redis_prefix="test_adk:")
+    assert asyncio.run(scenario(from_env)) == "server-key-value"
+
+
 def test_discovery_error_is_redacted_too() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

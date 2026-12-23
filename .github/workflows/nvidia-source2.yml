@@ -37,6 +37,13 @@ jobs:
       - name: Admin gate security regression (real HTTP through the app)
         run: pytest -q -s tests/test_security_admin.py
 
+  ops:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy and rollback validation (stubbed docker, curl, python3)
+        run: sudo bash scripts/verify_deploy_rollback.sh
+
   redis:
     runs-on: ubuntu-latest
     env:

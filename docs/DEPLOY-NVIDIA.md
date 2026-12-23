@@ -147,6 +147,8 @@ nothing is deployed until the owner approves the merge and the VPS run.
    It restores the target with `rsync --delete`, rebuilds the same isolated
    Compose project, waits for `/health` and reinstalls the Nginx snippet
    from the restored tree. Backups are never deleted by the scripts.
+   CI validates both scripts (stubbed docker/curl/python3, fake tokens) with
+   `sudo bash scripts/verify_deploy_rollback.sh` in the `ops` job.
 
 ## 6. Isolation and failover
 

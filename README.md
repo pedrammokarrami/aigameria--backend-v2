@@ -217,7 +217,10 @@ AIGAMERIA_ADMIN_ALLOW_OPEN=false # explicit development-only opt-in (with AIGAME
 
 With a key empty its source is simply not configured (`/free-tokens` shows
 which sources are configured; with none configured `run` answers
-`ok: false`, `error: "not_configured"`). For a one-off check the admin may
+`ok: false`, `error: "not_configured"`). Deploy/rollback scripts are checked in
+CI by `sudo bash scripts/verify_deploy_rollback.sh` (stubbed docker, curl and
+python3: backup, `.env` kept, no token printed, restore, refusal of a broken
+backup, `bash -n`). For a one-off check the admin may
 pass their own provider key in the ephemeral `X-Provider-Key` request header
 (`check`, `run`, `verify`); it is never logged, stored or returned. `run`
 also accepts `timeout` (seconds) for one call. **Fail-closed admin gate:**
