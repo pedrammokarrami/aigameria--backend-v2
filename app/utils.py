@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Any, Optional
 
-_WS_RE = re.compile(r"[ \t\u00a0]+")
+_WS_RE = re.compile(r"\s+")
 
 
 def collapse(text: str) -> str:

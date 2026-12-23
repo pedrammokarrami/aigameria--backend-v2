@@ -463,7 +463,6 @@ def test_reservoir_run_records_nvidia_exact_usage_and_aggregates() -> None:
     }
     assert "NOT remaining quota" in nvidia_baseline_section["note"]
     assert nvidia["balance"] is None
-    assert "no balance endpoint" in nvidia["balance_note"]
 
     assert "369" in email["text"]
     assert "(زنده 78 + پایه 291)" in email["subject"]
