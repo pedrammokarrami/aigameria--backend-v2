@@ -225,7 +225,9 @@ pass their own provider key in the ephemeral `X-Provider-Key` request header
 (`check`, `run`, `verify`); it is never logged, stored or returned. `run`
 also accepts `timeout` (seconds) for one call. **Fail-closed admin gate:**
 every Free Tokens admin endpoint (`/api/v1/free-tokens`, `/models`, `/email`,
-`run`, `check`, `revalidate`, `verify` and `/health/nvidia`) requires
+`run`, `check`, `revalidate`, `verify`, `/health/nvidia`,
+`/api/v1/diagnostics` and the Token Vault `/api/v1/token-vault/admin/*`
+routes) requires
 `X-Admin-Token` to match `AIGAMERIA_ADMIN_TOKEN` (the page asks once and keeps
 it in `sessionStorage`, never `localStorage`). With no `AIGAMERIA_ADMIN_TOKEN`
 configured it fails closed (401 “admin token is not configured”); only an
@@ -255,6 +257,12 @@ migrated on read.
 | POST | `/aigameria-ai/api/v1/free-tokens/revalidate` | `/api/v1/free-tokens/revalidate` | **admin** one bounded revalidation tick |
 | POST | `/aigameria-ai/api/v1/free-tokens/verify` | `/api/v1/free-tokens/verify` | **admin** real HTTP acceptance check of NVIDIA (7 calls, bounded by `AIGAMERIA_NVIDIA_VERIFY_BUDGET`) |
 | GET | `/aigameria-ai/api/v1/free-tokens/email` | `/api/v1/free-tokens/email` | **admin** email draft with the exact per-provider totals (nothing sent) |
+| GET | `/aigameria-ai/api/v1/diagnostics` | `/api/v1/diagnostics` | **admin** recent stage failures (no longer public) |
+| POST | `/aigameria-ai/api/v1/token-vault/execute` | `/api/v1/token-vault/execute` | **project credential** one Vault request (sanitized envelope) |
+| GET | `/aigameria-ai/api/v1/token-vault/models` | `/api/v1/token-vault/models` | **project credential** approved capabilities and limits |
+| GET | `/aigameria-ai/api/v1/token-vault/status` | `/api/v1/token-vault/status` | **project credential** sanitized availability (no provider names) |
+| GET | `/aigameria-ai/api/v1/token-vault/usage` | `/api/v1/token-vault/usage` | **project credential** this project's own counters |
+| * | `/aigameria-ai/api/v1/token-vault/admin/*` | `/api/v1/token-vault/admin/*` | **admin** project credentials, provider keys (encrypted), provider checks, audit |
 
 ```bash
 curl -s https://<domain>/aigameria-ai/health/nvidia | jq .status, .eligible_models, .circuits_open
@@ -277,15 +285,71 @@ the new routes. A deploy keeps a rollback backup (see
 **Tests.** Offline: `pytest -q tests/test_offline.py tests/test_token_providers.py tests/test_security_admin.py`
 (fake transport, no network; the security suite is real HTTP through the
 FastAPI app — valid/invalid/missing token, fail-closed production, no leak in
-log/response, no alternative path). Redis persistence: `tests/test_redis_live.py`
-runs against a real Redis in the CI `redis` job (service `redis:7-alpine`;
-skipped when `AIGAMERIA_TEST_REDIS_URL` is not set). Live NVIDIA:
+log/response, no alternative path). Token Vault:
+`pytest -q -s tests/test_token_vault.py tests/test_token_vault_sdk.py`
+(real HTTP through the app — credentials, scopes, expiry, revocation,
+rotation, TLS, rate limits, daily quotas, idempotency, encrypted provider
+secrets, sanitized failures, cross-project isolation, no secret in logs/store/
+responses — plus the bundled SDK against a real local HTTP stub). Redis
+persistence: `tests/test_redis_live.py` runs against a real Redis in the CI
+`redis` job (service `redis:7-alpine`; skipped when
+`AIGAMERIA_TEST_REDIS_URL` is not set). Live NVIDIA:
 `tests/test_nvidia_live.py` runs real HTTP against integrate.api.nvidia.com
 when `NVIDIA_API_KEY` (or `AIGAMERIA_NVIDIA_API_KEY`) is set and skips
 otherwise; the GitHub Actions workflow `.github/workflows/nvidia-source2.yml`
-runs all three (live needs the `NVIDIA_API_KEY` repository secret). The admin
-page's «تأیید زندهٔ NVIDIA» button calls the same acceptance check on the
-server (`POST /api/v1/free-tokens/verify`) and shows the exact evidence.
+runs all of them (offline, security, ops, vault, redis, nvidia-live — live
+needs the `NVIDIA_API_KEY` repository secret). The admin page's «تأیید زندهٔ
+NVIDIA» button calls the same acceptance check on the server
+(`POST /api/v1/free-tokens/verify`) and shows the exact evidence.
+
+## AIGAMERIA Universal Free Token Vault
+
+The central, provider-independent capability every AIGAMERIA and Petros
+project uses to reach the free AI providers. A consuming project configures
+only `TOKEN_VAULT_BASE_URL` and its own project credential
+(`TOKEN_VAULT_PROJECT_KEY`); it stores no NVIDIA or DeepSeek key, names no
+model and implements no provider fallback. Provider names, keys, model ids
+and routing decisions never leave this server.
+
+- Public API (`Authorization: Bearer tva_…`): `POST /api/v1/token-vault/execute`
+  (body `{project_id, task, model_preferences?, input, generation_parameters?}`;
+  response `{request_id, status, result, usage_metadata, error_code?}`),
+  `GET /models`, `GET /status`, `GET /usage`. Capability vocabulary only:
+  tasks `chat`/`reasoning`/`visible`, preferences
+  `visible`/`reasoning`/`fast`/`balanced`.
+- Admin API (separate, `X-Admin-Token` fail-closed gate):
+  `/api/v1/token-vault/admin/status`, `/admin/projects` (create / rotate /
+  revoke — the credential is shown once, only a salted hash is stored),
+  `PUT|DELETE /admin/providers/{deepseek|nvidia}/key` (Fernet-encrypted at
+  rest with `AIGAMERIA_VAULT_MASTER_KEY`), `POST
+  /admin/providers/{provider}/check` (verify each provider independently).
+- Security: https only, per-project credential with scopes, expiry,
+  revocation and rotation; per-project per-minute rate limit and daily
+  request + token quotas; request-size and input limits; optional
+  `Idempotency-Key` replay with conflict detection; fixed sanitized error
+  codes; no provider, model or upstream text in public responses; diagnostics
+  is admin-only and `/health` no longer carries it.
+- Reliability: reuses the Free Tokens routing engine — verified active models
+  only, per-model health, circuit breakers, bounded revalidation, failover,
+  exact usage. A capability is reported `available` only after a live
+  successful call was recorded; a configured key with no evidence is
+  `unverified`.
+- Docs: [`docs/token-vault/`](./docs/token-vault/README.md) (architecture,
+  API, threat model, deployment/recovery, provider onboarding, integration,
+  acceptance), SDK `sdk/token_vault_client.py`, examples
+  `examples/token_vault/`. The real consumer integration is Code Studio
+  (`server/token-vault.js` in the Code Studio repository).
+
+```bash
+# admin: issue a project credential (shown once)
+curl -s -X POST https://<domain>/aigameria-ai/api/v1/token-vault/admin/projects \
+  -H "X-Admin-Token: $AIGAMERIA_ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"project_id":"code-studio","name":"Code Studio"}'
+# consumer: one request with only the project credential
+curl -s -X POST https://<domain>/aigameria-ai/api/v1/token-vault/execute \
+  -H "Authorization: Bearer $TOKEN_VAULT_PROJECT_KEY" -H 'content-type: application/json' \
+  -d '{"project_id":"code-studio","task":"chat","input":"hello"}' | jq .status, .result.text
+```
 
 ## Deploy on the VPS (isolated from gaming-ai-router)
 

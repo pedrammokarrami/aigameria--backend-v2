@@ -29,8 +29,9 @@ nothing is deployed until the owner approves the merge and the VPS run.
 
 - Every Free Tokens admin endpoint requires `X-Admin-Token` to match
   `AIGAMERIA_ADMIN_TOKEN`: `GET /api/v1/free-tokens`, `/models`, `/email`,
-  `POST run`, `check`, `revalidate`, `verify`, and `GET /health/nvidia` (it
-  carries the exact usage totals).
+  `POST run`, `check`, `revalidate`, `verify`, `GET /health/nvidia` (it
+  carries the exact usage totals), `GET /api/v1/diagnostics` and the whole
+  Token Vault admin API (`/api/v1/token-vault/admin/*`).
 - All of them go through one FastAPI dependency (`require_admin` in
   `app/main.py`); none has its own check and none is left out.
 - With `AIGAMERIA_ADMIN_TOKEN` empty the gate **fails closed** in production:
@@ -43,7 +44,11 @@ nothing is deployed until the owner approves the merge and the VPS run.
   slash redirect or another HTTP method do not authenticate.
 - Public and unchanged: `/health`, `/free-tokens` (the page shell), `/audit`,
   `/api/v1/ask`, `/translate`, `/say`, `/voice`, `/speak`, `/v1/models`,
-  `/v1/chat/completions`, `/api/v1/audit/code`, `/api/v1/diagnostics`.
+  `/v1/chat/completions`, `/api/v1/audit/code`. `/api/v1/diagnostics` is now
+  admin-gated; `/health` no longer carries the diagnostics list (it keeps
+  liveness, redis and the free-tokens summary). The Token Vault public API
+  (`/api/v1/token-vault/execute`, `/models`, `/status`, `/usage`) is
+  authenticated by the project credential, never by the admin token.
 - `X-Provider-Key` is still the optional per-request provider key for
   `run`/`check`/`verify` only; it is not admin auth and is not stored or
   logged. The page asks once for the admin token and keeps it in
