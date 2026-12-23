@@ -1087,7 +1087,7 @@ class DeepSeekProvider(TokenProvider):
                 "status": 0,
                 "models": [],
                 "count": 0,
-                "error": str(exc)[:200] or "timeout",
+                "error": redact_secrets(str(exc)[:200] or "timeout"),
                 "error_class": "timeout",
             }
         except Exception as exc:  # noqa: BLE001
@@ -1096,11 +1096,11 @@ class DeepSeekProvider(TokenProvider):
                 "status": 0,
                 "models": [],
                 "count": 0,
-                "error": str(exc)[:300],
+                "error": redact_secrets(str(exc)[:300]),
                 "error_class": "network",
             }
         if response.status_code != 200:
-            text = response.text[:300]
+            text = redact_secrets(response.text[:300])
             return {
                 "ok": False,
                 "status": response.status_code,
@@ -1140,7 +1140,7 @@ class DeepSeekProvider(TokenProvider):
                 timeout=httpx.Timeout(15.0, connect=10.0),
             )
         except Exception as exc:  # noqa: BLE001
-            return None, f"balance call failed: {str(exc)[:120]}"
+            return None, f"balance call failed: {redact_secrets(str(exc)[:120])}"
         if response.status_code != 200:
             return None, f"balance call answered HTTP {response.status_code}"
         try:
@@ -1366,7 +1366,7 @@ class NvidiaProvider(TokenProvider):
                 "status": 0,
                 "models": [],
                 "count": 0,
-                "error": str(exc)[:200] or "timeout",
+                "error": redact_secrets(str(exc)[:200] or "timeout"),
                 "error_class": "timeout",
             }
         except Exception as exc:  # noqa: BLE001
@@ -1375,11 +1375,11 @@ class NvidiaProvider(TokenProvider):
                 "status": 0,
                 "models": [],
                 "count": 0,
-                "error": str(exc)[:300],
+                "error": redact_secrets(str(exc)[:300]),
                 "error_class": "network",
             }
         if response.status_code != 200:
-            text = response.text[:300]
+            text = redact_secrets(response.text[:300])
             return {
                 "ok": False,
                 "status": response.status_code,

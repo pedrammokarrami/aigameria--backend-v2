@@ -1204,3 +1204,28 @@ def test_admin_token_guard() -> None:
     assert _admin_ok("wrong", "s3cret") is False
     assert _admin_ok("s3cret", "s3cret") is True
     assert _admin_ok(" s3cret ", "s3cret") is True
+
+
+def test_discovery_error_is_redacted_too() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={
+                "error": {
+                    "message": "Authentication Fails, Your api key: ****26ee is invalid"
+                }
+            },
+        )
+
+    async def scenario() -> Any:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await NvidiaProvider(
+                _settings(nvidia_api_key="local-test-value"), client
+            ).discover()
+
+    found = asyncio.run(scenario())
+    assert found["ok"] is False
+    assert found["status"] == 401
+    assert found["error_class"] == "auth"
+    assert "26ee" not in found["error"]
+    assert "[redacted]" in found["error"]
