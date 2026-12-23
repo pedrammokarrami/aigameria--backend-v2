@@ -390,8 +390,13 @@ details summary{cursor:pointer}
 
   async function loadSnapshot() {
     try {
-      var res = await fetch("api/v1/free-tokens", { headers: { Accept: "application/json" } });
-      applySnapshot(await res.json());
+      var out = await getJson("api/v1/free-tokens");
+      if (out.status === 200) {
+        applySnapshot(out.data || {});
+        return;
+      }
+      var data = out.data || {};
+      $("status").textContent = "وضعیت: " + String(data.error || data.detail || ("HTTP " + out.status));
     } catch (e) {
       $("status").textContent = "خواندن وضعیت ناموفق بود: " + String((e && e.message) || e);
     }
@@ -405,12 +410,12 @@ details summary{cursor:pointer}
     return headers;
   }
 
-  async function postJson(path, body) {
+  async function adminFetch(path, options) {
     var tried = 0;
     while (true) {
-      var options = { method: "POST", headers: adminHeaders({ "Content-Type": "application/json", Accept: "application/json" }) };
-      if (body !== undefined) { options.body = JSON.stringify(body); }
-      var res = await fetch(path, options);
+      var opts = options || {};
+      opts.headers = adminHeaders(opts.headers || { Accept: "application/json" });
+      var res = await fetch(path, opts);
       if (res.status === 401 && tried === 0) {
         var given = window.prompt("رمز ادمین (X-Admin-Token) را وارد کن:");
         if (given) {
@@ -421,9 +426,21 @@ details summary{cursor:pointer}
       }
       var data = null;
       try { data = await res.json(); } catch (e) { data = { ok: false, error: "bad json" }; }
-      if (res.status === 401 && data && data.detail) { data = { ok: false, error: String(data.detail) }; }
+      if ((res.status === 401 || res.status === 403) && data && data.detail) {
+        data = { ok: false, error: String(data.detail) };
+      }
       return { status: res.status, data: data || {} };
     }
+  }
+
+  async function getJson(path) {
+    return adminFetch(path, { method: "GET" });
+  }
+
+  async function postJson(path, body) {
+    var options = { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" } };
+    if (body !== undefined) { options.body = JSON.stringify(body); }
+    return adminFetch(path, options);
   }
 
   function showAction(title, data) {
@@ -623,9 +640,12 @@ details summary{cursor:pointer}
     var button = $("email-btn");
     button.disabled = true;
     try {
-      var res = await fetch("api/v1/free-tokens/email", { headers: { Accept: "application/json" } });
-      var data = await res.json();
-      if (!data.ok) { $("email-note").textContent = String(data.message || "ایمیل ساخته نشد"); return; }
+      var out = await getJson("api/v1/free-tokens/email");
+      var data = out.data || {};
+      if (out.status !== 200 || !data.ok) {
+        $("email-note").textContent = String(data.message || data.error || "ایمیل ساخته نشد");
+        return;
+      }
       $("email-note").textContent = "به: " + String(data.to || "") + " · موضوع: " + String(data.subject || "");
       var pre = $("email-text");
       pre.hidden = false;

@@ -1195,15 +1195,50 @@ def test_nvidia_health_is_degraded_after_one_model_opens_its_circuit() -> None:
     assert health["models"]["unavailable"] == 1
 
 
-def test_admin_token_guard() -> None:
-    from app.main import _admin_ok
+def test_admin_gate_fails_closed_in_production() -> None:
+    from app.main import _admin_problem
 
-    assert _admin_ok(None, "") is True
-    assert _admin_ok("anything", "") is True
-    assert _admin_ok(None, "s3cret") is False
-    assert _admin_ok("wrong", "s3cret") is False
-    assert _admin_ok("s3cret", "s3cret") is True
-    assert _admin_ok(" s3cret ", "s3cret") is True
+    def settings(**overrides: Any) -> Settings:
+        values: dict[str, Any] = {
+            "environment": "production",
+            "admin_token": "",
+            "admin_allow_open": False,
+        }
+        values.update(overrides)
+        return Settings(_env_file=None, **values)
+
+    closed = settings()
+    assert _admin_problem(None, closed) == (401, "admin token is not configured")
+    assert _admin_problem("anything", closed) == (401, "admin token is not configured")
+    # the opt-in flag alone does not open production
+    assert _admin_problem(None, settings(admin_allow_open=True)) == (
+        401,
+        "admin token is not configured",
+    )
+    # explicit development opt-in opens it without a token
+    dev_open = settings(environment="development", admin_allow_open=True)
+    assert _admin_problem(None, dev_open) is None
+    assert _admin_problem("anything", dev_open) is None
+    # development without the opt-in still fails closed
+    assert _admin_problem(None, settings(environment="development")) == (
+        401,
+        "admin token is not configured",
+    )
+
+
+def test_admin_gate_checks_the_configured_token() -> None:
+    from app.main import _admin_problem
+
+    configured = Settings(
+        _env_file=None,
+        environment="production",
+        admin_token="s3cret-value",
+        admin_allow_open=False,
+    )
+    assert _admin_problem(None, configured) == (401, "admin token required")
+    assert _admin_problem("wrong", configured) == (403, "admin token rejected")
+    assert _admin_problem("s3cret-value", configured) is None
+    assert _admin_problem(" s3cret-value ", configured) is None
 
 
 def test_discovery_error_is_redacted_too() -> None:

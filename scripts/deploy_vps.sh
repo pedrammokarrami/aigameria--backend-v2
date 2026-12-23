@@ -50,7 +50,8 @@ if [ ! -f "$TARGET_DIR/.env" ]; then
   log "created $TARGET_DIR/.env from .env.example (review it before production)"
 fi
 if ! $SUDO grep -q '^AIGAMERIA_ADMIN_TOKEN=.' "$TARGET_DIR/.env"; then
-  log "WARNING: AIGAMERIA_ADMIN_TOKEN is empty; the Free Tokens admin endpoints stay open"
+  log "WARNING: AIGAMERIA_ADMIN_TOKEN is empty; the Free Tokens admin API fails closed (401) in production"
+  log "         (development only opt-in: AIGAMERIA_ENVIRONMENT=development + AIGAMERIA_ADMIN_ALLOW_OPEN=true)"
 fi
 if ! $SUDO grep -q '^AIGAMERIA_NVIDIA_API_KEY=.' "$TARGET_DIR/.env"; then
   log "note: AIGAMERIA_NVIDIA_API_KEY is empty; NVIDIA source #2 stays keyless (not configured)"
@@ -59,6 +60,17 @@ fi
 log "2/8 building and starting the isolated stack"
 cd "$TARGET_DIR"
 $SUDO docker compose up -d --build
+
+# The admin token is read from .env and given to curl on stdin (-K -), so it
+# never appears in process arguments, the history or this log.
+ADMIN_TOKEN="$($SUDO grep -m1 '^AIGAMERIA_ADMIN_TOKEN=' "$TARGET_DIR/.env" | cut -d= -f2- | tr -d '\r"' || true)"
+admin_curl() {
+  if [ -n "${ADMIN_TOKEN:-}" ]; then
+    printf 'header = "X-Admin-Token: %s"\n' "$ADMIN_TOKEN" | curl -fsS -K - "$@"
+  else
+    curl -fsS "$@"
+  fi
+}
 
 log "3/8 waiting for /health"
 healthy=0
@@ -77,13 +89,21 @@ fi
 curl -fsS http://127.0.0.1:8095/health
 printf '\n'
 
-log "3b/8 production health of NVIDIA source #2"
-curl -fsS --max-time 10 http://127.0.0.1:8095/health/nvidia
-printf '\n'
+log "3b/8 production health of NVIDIA source #2 (admin API: X-Admin-Token when set)"
+if admin_curl --max-time 10 http://127.0.0.1:8095/health/nvidia; then
+  printf '\n'
+else
+  printf '\n'
+  log "note: /health/nvidia answered 401 — the admin API fails closed; set AIGAMERIA_ADMIN_TOKEN in .env"
+fi
 
 log "3c/8 Free Tokens Repository API (real state, no network call)"
-curl -fsS --max-time 15 http://127.0.0.1:8095/api/v1/free-tokens \
-  | python3 -c 'import json,sys; d=json.load(sys.stdin); print("ok=", d.get("ok"), "sources=", [(s["provider"], s["configured"]) for s in d.get("sources", [])], "live_total=", d["totals"]["live"]["total_tokens"], "baseline_total=", d["totals"]["baseline"]["total_tokens"])'
+if admin_curl --max-time 15 http://127.0.0.1:8095/api/v1/free-tokens \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print("ok=", d.get("ok"), "sources=", [(s["provider"], s["configured"]) for s in d.get("sources", [])], "live_total=", d["totals"]["live"]["total_tokens"], "baseline_total=", d["totals"]["baseline"]["total_tokens"])'; then
+  true
+else
+  log "note: /api/v1/free-tokens answered 401 — set AIGAMERIA_ADMIN_TOKEN in .env to read it"
+fi
 
 log "4/8 installing the Nginx snippet"
 if [ -d /etc/nginx/snippets ]; then

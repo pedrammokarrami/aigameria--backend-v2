@@ -210,7 +210,9 @@ with that note.
 # .env next to docker-compose.yml
 AIGAMERIA_DEEPSEEK_API_KEY=...   # https://platform.deepseek.com/api_keys
 AIGAMERIA_NVIDIA_API_KEY=...     # https://build.nvidia.com (API keys)
-AIGAMERIA_ADMIN_TOKEN=...        # optional guard for the mutating admin endpoints
+AIGAMERIA_ENVIRONMENT=production # default; only development + the opt-in may open without a token
+AIGAMERIA_ADMIN_TOKEN=...        # admin gate: every Free Tokens admin endpoint needs X-Admin-Token
+AIGAMERIA_ADMIN_ALLOW_OPEN=false # explicit development-only opt-in (with AIGAMERIA_ENVIRONMENT=development)
 ```
 
 With a key empty its source is simply not configured (`/free-tokens` shows
@@ -218,12 +220,19 @@ which sources are configured; with none configured `run` answers
 `ok: false`, `error: "not_configured"`). For a one-off check the admin may
 pass their own provider key in the ephemeral `X-Provider-Key` request header
 (`check`, `run`, `verify`); it is never logged, stored or returned. `run`
-also accepts `timeout` (seconds) for one call. When `AIGAMERIA_ADMIN_TOKEN`
-is set, `run`/`check`/`revalidate`/`verify` require the matching
-`X-Admin-Token` header (the page asks once and keeps it in `sessionStorage`);
-keys are never written to code, logs, the ledger, health output or responses
-(provider error text is scrubbed by `redact_secrets()`, the Redis URL in the
-log by `redact_url()`).
+also accepts `timeout` (seconds) for one call. **Fail-closed admin gate:**
+every Free Tokens admin endpoint (`/api/v1/free-tokens`, `/models`, `/email`,
+`run`, `check`, `revalidate`, `verify` and `/health/nvidia`) requires
+`X-Admin-Token` to match `AIGAMERIA_ADMIN_TOKEN` (the page asks once and keeps
+it in `sessionStorage`, never `localStorage`). With no `AIGAMERIA_ADMIN_TOKEN`
+configured it fails closed (401 “admin token is not configured”); only an
+explicit development opt-in (`AIGAMERIA_ENVIRONMENT=development` **and**
+`AIGAMERIA_ADMIN_ALLOW_OPEN=true`) stays open without a token. There is no
+other bypass: query params, `Authorization`, `X-Provider-Key`, a trailing
+slash or another method do not authenticate (`/health`, `/free-tokens` and the
+`/api/v1/ask` family stay public). Keys are never written to code, logs, the
+ledger, health output or responses (provider error text is scrubbed by
+`redact_secrets()`, the Redis URL in the log by `redact_url()`).
 
 The ledger and health are stored in Redis without expiry (`ttl=0`) and the
 dedicated Redis runs `--maxmemory-policy volatile-lru`, so only expiring
@@ -234,15 +243,15 @@ migrated on read.
 | Method | Path (public) | Container | Purpose |
 |---|---|---|---|
 | GET | `/aigameria-ai/health` | `/health` | liveness + free-tokens health summary |
-| GET | `/aigameria-ai/health/nvidia` | `/health/nvidia` | production readiness of NVIDIA source #2 (no network call, no key values) |
+| GET | `/aigameria-ai/health/nvidia` | `/health/nvidia` | **admin** readiness of NVIDIA source #2 (no network call, no key values) |
 | GET | `/aigameria-ai/free-tokens` | `/free-tokens` | admin page: totals, sources, models, health, history |
-| GET | `/aigameria-ai/api/v1/free-tokens` | `/api/v1/free-tokens` | snapshot: per-provider usage (live/baseline/total), health, NVIDIA registry |
-| GET | `/aigameria-ai/api/v1/free-tokens/models` | `/api/v1/free-tokens/models` | NVIDIA active + diagnostic registry with health |
-| POST | `/aigameria-ai/api/v1/free-tokens/run` | `/api/v1/free-tokens/run` | one routed request (exact usage recorded) |
-| POST | `/aigameria-ai/api/v1/free-tokens/check` | `/api/v1/free-tokens/check` | live availability check now |
-| POST | `/aigameria-ai/api/v1/free-tokens/revalidate` | `/api/v1/free-tokens/revalidate` | one bounded revalidation tick |
-| POST | `/aigameria-ai/api/v1/free-tokens/verify` | `/api/v1/free-tokens/verify` | real HTTP acceptance check of NVIDIA (7 calls, bounded by `AIGAMERIA_NVIDIA_VERIFY_BUDGET`) |
-| GET | `/aigameria-ai/api/v1/free-tokens/email` | `/api/v1/free-tokens/email` | email draft with the exact per-provider totals (nothing sent) |
+| GET | `/aigameria-ai/api/v1/free-tokens` | `/api/v1/free-tokens` | **admin** snapshot: per-provider usage (live/baseline/total), health, NVIDIA registry |
+| GET | `/aigameria-ai/api/v1/free-tokens/models` | `/api/v1/free-tokens/models` | **admin** NVIDIA active + diagnostic registry with health |
+| POST | `/aigameria-ai/api/v1/free-tokens/run` | `/api/v1/free-tokens/run` | **admin** one routed request (exact usage recorded) |
+| POST | `/aigameria-ai/api/v1/free-tokens/check` | `/api/v1/free-tokens/check` | **admin** live availability check now |
+| POST | `/aigameria-ai/api/v1/free-tokens/revalidate` | `/api/v1/free-tokens/revalidate` | **admin** one bounded revalidation tick |
+| POST | `/aigameria-ai/api/v1/free-tokens/verify` | `/api/v1/free-tokens/verify` | **admin** real HTTP acceptance check of NVIDIA (7 calls, bounded by `AIGAMERIA_NVIDIA_VERIFY_BUDGET`) |
+| GET | `/aigameria-ai/api/v1/free-tokens/email` | `/api/v1/free-tokens/email` | **admin** email draft with the exact per-provider totals (nothing sent) |
 
 ```bash
 curl -s https://<domain>/aigameria-ai/health/nvidia | jq .status, .eligible_models, .circuits_open
@@ -262,8 +271,10 @@ the new routes. A deploy keeps a rollback backup (see
 [`docs/DEPLOY-NVIDIA.md`](./docs/DEPLOY-NVIDIA.md) and
 `scripts/rollback_vps.sh`).
 
-**Tests.** Offline: `pytest -q tests/test_offline.py tests/test_token_providers.py`
-(fake transport, no network). Redis persistence: `tests/test_redis_live.py`
+**Tests.** Offline: `pytest -q tests/test_offline.py tests/test_token_providers.py tests/test_security_admin.py`
+(fake transport, no network; the security suite is real HTTP through the
+FastAPI app — valid/invalid/missing token, fail-closed production, no leak in
+log/response, no alternative path). Redis persistence: `tests/test_redis_live.py`
 runs against a real Redis in the CI `redis` job (service `redis:7-alpine`;
 skipped when `AIGAMERIA_TEST_REDIS_URL` is not set). Live NVIDIA:
 `tests/test_nvidia_live.py` runs real HTTP against integrate.api.nvidia.com

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import Body, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
@@ -19,7 +19,7 @@ from .adk_agent import GamingAgent
 from .audit import audit_codebase
 from .audit_page import AUDIT_HTML
 from .cache import ResponseCache
-from .config import get_settings
+from .config import Settings, get_settings
 from .deep_search import DeepSearch
 from .diagnostics import recent as recent_diagnostics
 from .free_tokens import FreeTokenReservoir
@@ -133,20 +133,42 @@ def _services() -> SimpleNamespace:
     return app.state.services
 
 
-def _admin_ok(token: Optional[str], expected: Optional[str] = None) -> bool:
-    """No admin_token set = open (as before); set = the header must match."""
-    secret = (
-        expected if expected is not None else (get_settings().admin_token or "")
-    ).strip()
-    if not secret:
-        return True
-    given = (token or "").strip()
-    return bool(given) and hmac.compare_digest(given, secret)
+def _admin_problem(
+    token: Optional[str], settings: Optional[Settings] = None
+) -> Optional[tuple[int, str]]:
+    """Why an admin request is refused, or None when it may run.
+
+    With AIGAMERIA_ADMIN_TOKEN set the X-Admin-Token header must match it.
+    With no token configured the admin API fails closed (401): only an
+    explicit development opt-in (environment development and
+    AIGAMERIA_ADMIN_ALLOW_OPEN=true) leaves it open without a token.
+    """
+    if settings is None:
+        settings = get_settings()
+    secret = (settings.admin_token or "").strip()
+    if secret:
+        given = (token or "").strip()
+        if not given:
+            return 401, "admin token required"
+        if not hmac.compare_digest(given, secret):
+            return 403, "admin token rejected"
+        return None
+    environment = (settings.environment or "production").strip().lower()
+    if environment in ("development", "dev") and bool(settings.admin_allow_open):
+        return None
+    return 401, "admin token is not configured"
 
 
-def _require_admin(token: Optional[str]) -> None:
-    if not _admin_ok(token):
-        raise HTTPException(status_code=401, detail="admin token required")
+def require_admin(
+    request: Request,
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+) -> None:
+    """FastAPI dependency: every admin endpoint goes through this one gate."""
+    settings = getattr(request.app.state, "settings", None) or get_settings()
+    problem = _admin_problem(x_admin_token, settings)
+    if problem is not None:
+        status, detail = problem
+        raise HTTPException(status_code=status, detail=detail)
 
 
 @app.get("/")
@@ -186,8 +208,8 @@ async def health() -> Dict[str, Any]:
 
 
 @app.get("/health/nvidia")
-async def health_nvidia() -> Dict[str, Any]:
-    """Production readiness of NVIDIA source #2 (never returns key values)."""
+async def health_nvidia(_admin: None = Depends(require_admin)) -> Dict[str, Any]:
+    """Production readiness of NVIDIA source #2 (admin data: X-Admin-Token)."""
     return await _services().free_tokens.nvidia_health()
 
 
@@ -409,13 +431,17 @@ async def audit_code() -> Dict[str, Any]:
 
 
 @app.get("/api/v1/free-tokens")
-async def free_tokens_state() -> Dict[str, Any]:
+async def free_tokens_state(
+    _admin: None = Depends(require_admin),
+) -> Dict[str, Any]:
     """مخزن توکن‌های رایگان: per-provider exact usage and real health."""
     return await _services().free_tokens.snapshot()
 
 
 @app.get("/api/v1/free-tokens/models")
-async def free_tokens_models() -> Dict[str, Any]:
+async def free_tokens_models(
+    _admin: None = Depends(require_admin),
+) -> Dict[str, Any]:
     """The NVIDIA registry (active + diagnostic) with each model's health."""
     snapshot = await _services().free_tokens.snapshot()
     nvidia = snapshot["nvidia"]
@@ -435,15 +461,14 @@ async def free_tokens_models() -> Dict[str, Any]:
 async def free_tokens_run(
     req: FreeTokensRequest,
     x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
-    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+    _admin: None = Depends(require_admin),
 ) -> Dict[str, Any]:
     """Route one request to a healthy model and record its exact usage.
 
     A caller may pass their own provider key in the ephemeral X-Provider-Key
-    header for this one request; it is never logged, stored or returned.
-    When AIGAMERIA_ADMIN_TOKEN is set, X-Admin-Token must match it.
+    header for this one request; it is never logged, stored or returned. The
+    admin gate (X-Admin-Token) always runs first.
     """
-    _require_admin(x_admin_token)
     return await _services().free_tokens.run(
         prompt=req.prompt,
         language=req.language,
@@ -460,39 +485,39 @@ async def free_tokens_run(
 @app.post("/api/v1/free-tokens/check")
 async def free_tokens_check(
     x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
-    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+    _admin: None = Depends(require_admin),
 ) -> Dict[str, Any]:
     """Live availability check now: GET /models for every configured provider."""
-    _require_admin(x_admin_token)
     return await _services().free_tokens.check_live(key=x_provider_key)
 
 
 @app.post("/api/v1/free-tokens/revalidate")
 async def free_tokens_revalidate(
-    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+    _admin: None = Depends(require_admin),
 ) -> Dict[str, Any]:
     """Run one bounded revalidation tick (discovery + at most N due probes)."""
-    _require_admin(x_admin_token)
     return await _services().free_tokens.revalidate()
 
 
 @app.post("/api/v1/free-tokens/verify")
 async def free_tokens_verify(
     x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
-    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+    _admin: None = Depends(require_admin),
 ) -> Dict[str, Any]:
     """Real HTTP acceptance check of NVIDIA: one live call per active model.
 
     The X-Provider-Key header may carry the key for this one check; it is
-    never logged, stored or returned. When AIGAMERIA_ADMIN_TOKEN is set,
-    X-Admin-Token must match it.
+    never logged, stored or returned. The admin gate (X-Admin-Token) always
+    runs first.
     """
-    _require_admin(x_admin_token)
     return await _services().free_tokens.verify_nvidia(key=x_provider_key)
 
 
 @app.get("/api/v1/free-tokens/email")
-async def free_tokens_email(to: Optional[str] = None) -> Dict[str, Any]:
+async def free_tokens_email(
+    to: Optional[str] = None,
+    _admin: None = Depends(require_admin),
+) -> Dict[str, Any]:
     """A ready email draft holding the exact per-provider totals (nothing sent)."""
     return await _services().free_tokens.email_report(to=to)
 

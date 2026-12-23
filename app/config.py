@@ -142,14 +142,19 @@ class Settings(BaseSettings):
     free_tokens_failover: bool = True
 
     # ------------------------------------------------------------------
-    # Production hardening.
+    # Production security gate.
     #
-    # admin_token guards the mutating Free Tokens admin endpoints
-    # (run/check/revalidate/verify) through the X-Admin-Token header.
-    # Empty = no extra guard (the public page keeps working as before).
-    # The token is never written to a file, logged or returned.
+    # Every Free Tokens admin endpoint (snapshot, models, email, run, check,
+    # revalidate, verify and /health/nvidia) requires the X-Admin-Token
+    # header to match AIGAMERIA_ADMIN_TOKEN. With no token configured it
+    # fails closed (401): only an explicit development opt-in
+    # (AIGAMERIA_ENVIRONMENT=development AND AIGAMERIA_ADMIN_ALLOW_OPEN=true)
+    # leaves the admin API open without a token. The default environment is
+    # production. The token is never written to a file, logged or returned.
     # ------------------------------------------------------------------
+    environment: str = "production"
     admin_token: str = ""
+    admin_allow_open: bool = False
 
     cors_origins: str = "*"
 
