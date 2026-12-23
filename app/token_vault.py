@@ -45,6 +45,7 @@ import secrets
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -666,6 +667,14 @@ class TokenVault:
             revoked_at = project["revoked_at"]
         return {"ok": True, "project_id": pid, "status": "revoked", "revoked_at": revoked_at}
 
+    def _redis_scope(self) -> str:
+        """Whether the configured Redis URL points at this container or outside it."""
+        try:
+            host = (urlparse(str(self.settings.redis_url or "")).hostname or "").lower()
+        except Exception:  # noqa: BLE001 - a malformed URL is treated as loopback
+            host = ""
+        return "loopback" if host in ("", "127.0.0.1", "localhost", "::1") else "external"
+
     async def admin_status(self) -> Dict[str, Any]:
         async with self._lock:
             state = await self._load()
@@ -709,6 +718,7 @@ class TokenVault:
             "store_persistence": (
                 "redis" if getattr(self.cache, "redis_ok", False) else "memory-fallback"
             ),
+            "store_redis_scope": self._redis_scope(),
             "providers": providers,
             "projects": projects,
             "idempotency_entries": idem,

@@ -1,0 +1,45 @@
+name: Token Vault container redeploy persistence
+
+# Builds the production Docker image, runs it against a separate real Redis
+# container, destroys the app container and starts a brand-new one from the
+# same image. Proves the Vault store, encrypted provider ciphertext, usage
+# counters, daily quota and audit survive container recreation and redeploy
+# with an external Redis. No provider is called (no key is configured) and
+# every printed value is sanitized.
+on:
+  push:
+    branches: [feat/universal-token-vault]
+    paths:
+      - 'Dockerfile'
+      - 'requirements.txt'
+      - 'app/token_vault.py'
+      - 'app/token_vault_api.py'
+      - 'app/main.py'
+      - 'app/cache.py'
+      - 'app/free_tokens.py'
+      - 'app/token_providers.py'
+      - 'scripts/start.sh'
+      - 'scripts/vault_redeploy_acceptance.py'
+      - '.github/workflows/vault-redeploy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  redeploy-persistence:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the production image and prove redeploy persistence with an external Redis
+        run: python scripts/vault_redeploy_acceptance.py --report vault-redeploy.json
+      - name: Keep the redeploy evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vault-redeploy
+          path: vault-redeploy.json
+          if-no-files-found: warn

@@ -248,6 +248,7 @@ def test_credential_is_shown_once_and_only_a_hash_is_stored(monkeypatch: Any) ->
         assert credential not in status.text
         assert "token_hash" not in status.text
         assert MASTER_KEY not in status.text
+        assert status.json()["store_redis_scope"] == "loopback"
         # a duplicate project id is refused
         again = client.post(
             "/api/v1/token-vault/admin/projects",
