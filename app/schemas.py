@@ -105,6 +105,7 @@ class FreeTokensRequest(BaseModel):
     model: Optional[str] = Field(default=None, max_length=120)
     task: Optional[str] = Field(default=None, max_length=24)  # chat | reasoning | visible
     max_tokens: Optional[int] = Field(default=None, ge=16, le=8192)
+    timeout: Optional[float] = Field(default=None, ge=0.1, le=300)
     failover: Optional[bool] = None
 
 

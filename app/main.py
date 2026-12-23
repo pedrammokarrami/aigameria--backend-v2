@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 import httpx
-from fastapi import Body, FastAPI, HTTPException, Request, Response
+from fastapi import Body, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
@@ -409,8 +409,15 @@ async def free_tokens_models() -> Dict[str, Any]:
 
 
 @app.post("/api/v1/free-tokens/run")
-async def free_tokens_run(req: FreeTokensRequest) -> Dict[str, Any]:
-    """Route one request to a healthy model and record its exact usage."""
+async def free_tokens_run(
+    req: FreeTokensRequest,
+    x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
+) -> Dict[str, Any]:
+    """Route one request to a healthy model and record its exact usage.
+
+    A caller may pass their own provider key in the ephemeral X-Provider-Key
+    header for this one request; it is never logged, stored or returned.
+    """
     return await _services().free_tokens.run(
         prompt=req.prompt,
         language=req.language,
@@ -419,13 +426,17 @@ async def free_tokens_run(req: FreeTokensRequest) -> Dict[str, Any]:
         task=req.task,
         max_tokens=req.max_tokens,
         failover=req.failover,
+        timeout=req.timeout,
+        key=x_provider_key,
     )
 
 
 @app.post("/api/v1/free-tokens/check")
-async def free_tokens_check() -> Dict[str, Any]:
+async def free_tokens_check(
+    x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
+) -> Dict[str, Any]:
     """Live availability check now: GET /models for every configured provider."""
-    return await _services().free_tokens.check_live()
+    return await _services().free_tokens.check_live(key=x_provider_key)
 
 
 @app.post("/api/v1/free-tokens/revalidate")
@@ -435,9 +446,15 @@ async def free_tokens_revalidate() -> Dict[str, Any]:
 
 
 @app.post("/api/v1/free-tokens/verify")
-async def free_tokens_verify() -> Dict[str, Any]:
-    """Real HTTP acceptance check of NVIDIA: one live call per active model."""
-    return await _services().free_tokens.verify_nvidia()
+async def free_tokens_verify(
+    x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
+) -> Dict[str, Any]:
+    """Real HTTP acceptance check of NVIDIA: one live call per active model.
+
+    The X-Provider-Key header may carry the key for this one check; it is
+    never logged, stored or returned.
+    """
+    return await _services().free_tokens.verify_nvidia(key=x_provider_key)
 
 
 @app.get("/api/v1/free-tokens/email")

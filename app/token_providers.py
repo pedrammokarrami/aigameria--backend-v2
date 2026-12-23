@@ -1294,6 +1294,10 @@ class NvidiaProvider(TokenProvider):
             os.environ.get("NVIDIA_API_KEY") or ""
         ).strip()
 
+    def resolve_key(self, key: Optional[str] = None) -> str:
+        """The key of one request: the ephemeral override, else the configured one."""
+        return (key or "").strip() or self.key
+
     @property
     def base(self) -> str:
         return (
@@ -1389,11 +1393,13 @@ class NvidiaProvider(TokenProvider):
         language: str,
         max_tokens: Optional[int] = None,
         timeout: Optional[float] = None,
+        key: Optional[str] = None,
     ) -> ProviderResult:
         started = time.perf_counter()
         chosen = collapse(model or "") or self.default_model()
         zero = parse_usage(NVIDIA, {})
-        if not self.configured:
+        secret = self.resolve_key(key)
+        if not secret:
             return ProviderResult(
                 provider=NVIDIA,
                 model=chosen,
@@ -1410,7 +1416,7 @@ class NvidiaProvider(TokenProvider):
             float(timeout or self.settings.nvidia_timeout), connect=10.0
         )
         headers = {
-            "Authorization": f"Bearer {self.key}",
+            "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
             "Accept": "application/json",
         }

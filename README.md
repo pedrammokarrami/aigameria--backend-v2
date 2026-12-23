@@ -214,7 +214,10 @@ AIGAMERIA_NVIDIA_API_KEY=...     # https://build.nvidia.com (API keys)
 
 With a key empty its source is simply not configured (`/free-tokens` shows
 which sources are configured; with none configured `run` answers
-`ok: false`, `error: "not_configured"`).
+`ok: false`, `error: "not_configured"`). For a one-off check the admin may
+pass their own provider key in the ephemeral `X-Provider-Key` request header
+(`check`, `run`, `verify`); it is never logged, stored or returned. `run`
+also accepts `timeout` (seconds) for one call.
 
 | Method | Path (public) | Container | Purpose |
 |---|---|---|---|

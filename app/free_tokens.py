@@ -483,7 +483,11 @@ class FreeTokenReservoir:
 
     # -- routing ---------------------------------------------------------
     async def _plan(
-        self, want: str, preferred: Optional[str], task: str
+        self,
+        want: str,
+        preferred: Optional[str],
+        task: str,
+        key: Optional[str] = None,
     ) -> Dict[str, Any]:
         state = await self.health.load()
         now = time.time()
@@ -499,7 +503,10 @@ class FreeTokenReservoir:
             )
         for pname in providers_to_try:
             provider = self.providers[pname]
-            if not provider.configured:
+            has_key = provider.configured or (
+                pname == NVIDIA and bool((key or "").strip())
+            )
+            if not has_key:
                 skipped.append(
                     {"provider": pname, "model": "", "reason": "not_configured"}
                 )
@@ -567,6 +574,8 @@ class FreeTokenReservoir:
         task: Optional[str] = None,
         max_tokens: Optional[int] = None,
         failover: Optional[bool] = None,
+        timeout: Optional[float] = None,
+        key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One routed request; every billed call is recorded exactly once."""
         started = time.perf_counter()
@@ -593,13 +602,15 @@ class FreeTokenReservoir:
             "requested_model": preferred or "",
             "task": wanted_task,
         }
-        plan = await self._plan(want, preferred, wanted_task)
+        plan = await self._plan(want, preferred, wanted_task, key)
         candidates = list(plan["candidates"])
         if not allow_failover:
             candidates = candidates[:1]
         candidates = candidates[: max(1, int(self.settings.nvidia_max_attempts))]
         if not candidates:
-            configured = any(p.configured for p in self.providers.values())
+            configured = any(p.configured for p in self.providers.values()) or bool(
+                (key or "").strip()
+            )
             error = "not_configured" if not configured else "no_healthy_model"
             message = (
                 "کلید هیچ ارائه‌دهنده‌ای ثبت نشده است. AIGAMERIA_DEEPSEEK_API_KEY یا "
@@ -632,12 +643,23 @@ class FreeTokenReservoir:
             pname = str(cand["provider"])
             mname = str(cand["model"])
             prov = self.providers[pname]
-            res = await prov.complete(
-                model=mname,
-                prompt=text,
-                language=lang,
-                max_tokens=max_tokens,
-            )
+            if pname == NVIDIA:
+                res = await prov.complete(
+                    model=mname,
+                    prompt=text,
+                    language=lang,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                    key=key,
+                )
+            else:
+                res = await prov.complete(
+                    model=mname,
+                    prompt=text,
+                    language=lang,
+                    max_tokens=max_tokens,
+                    timeout=timeout,
+                )
             attempt = {
                 "attempt": index + 1,
                 "explicit": bool(cand.get("explicit")),
@@ -726,12 +748,15 @@ class FreeTokenReservoir:
         }
 
     # -- live availability check -----------------------------------------
-    async def check_live(self) -> Dict[str, Any]:
+    async def check_live(self, key: Optional[str] = None) -> Dict[str, Any]:
         """Live availability check now: GET /models (+ DeepSeek balance)."""
         results: List[Dict[str, Any]] = []
         for name in PROVIDER_ORDER:
             provider = self.providers[name]
-            if not provider.configured:
+            has_key = provider.configured or (
+                name == NVIDIA and bool((key or "").strip())
+            )
+            if not has_key:
                 results.append(
                     {
                         "provider": name,
@@ -741,7 +766,10 @@ class FreeTokenReservoir:
                     }
                 )
                 continue
-            discovery = await provider.discover()
+            if name == NVIDIA:
+                discovery = await provider.discover(key=key)
+            else:
+                discovery = await provider.discover()
             await self.health.record_discovery(
                 name,
                 discovery.get("models") or [],
@@ -773,10 +801,10 @@ class FreeTokenReservoir:
         }
 
     # -- NVIDIA live verification ----------------------------------------
-    async def verify_nvidia(self) -> Dict[str, Any]:
+    async def verify_nvidia(self, key: Optional[str] = None) -> Dict[str, Any]:
         """Real HTTP acceptance run of NVIDIA: auth, discovery, one call per active model."""
         provider = self.providers[NVIDIA]
-        if not provider.configured:
+        if not provider.configured and not (key or "").strip():
             return {
                 "ok": False,
                 "error": "not_configured",
@@ -786,7 +814,7 @@ class FreeTokenReservoir:
                 ),
             }
         started = time.perf_counter()
-        discovery = await provider.discover()
+        discovery = await provider.discover(key=key)
         await self.health.record_discovery(
             NVIDIA,
             discovery.get("models") or [],
@@ -826,6 +854,7 @@ class FreeTokenReservoir:
                 language="en",
                 max_tokens=64,
                 timeout=self.settings.nvidia_verify_timeout,
+                key=key,
             )
             usage = res.usage if isinstance(res.usage, dict) else parse_usage(NVIDIA, {})
             billed = any(
