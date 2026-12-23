@@ -415,7 +415,7 @@ def test_reservoir_run_records_nvidia_exact_usage_and_aggregates() -> None:
         return first, second, snap, email
 
     first, second, snap, email = asyncio.run(scenario())
-    assert captured[0]["url"] == "https://integrate.api.nvidia.com/chat/completions"
+    assert captured[0]["url"] == "https://integrate.api.nvidia.com/v1/chat/completions"
     assert captured[0]["auth"] == "Bearer local-test-value"
     assert captured[0]["body"]["model"] == "nvidia/nemotron-3-ultra-550b-a55b"
     assert captured[0]["body"]["stream"] is False

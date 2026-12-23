@@ -1421,7 +1421,7 @@ class NvidiaProvider(TokenProvider):
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        url = self.base + "/chat/completions"
+        url = self.base + "/v1/chat/completions"
         total_usage = {name: 0 for name in COUNTER_FIELDS}
         calls: List[Dict[str, Any]] = []
         status = 0
