@@ -210,6 +210,7 @@ with that note.
 # .env next to docker-compose.yml
 AIGAMERIA_DEEPSEEK_API_KEY=...   # https://platform.deepseek.com/api_keys
 AIGAMERIA_NVIDIA_API_KEY=...     # https://build.nvidia.com (API keys)
+AIGAMERIA_ADMIN_TOKEN=...        # optional guard for the mutating admin endpoints
 ```
 
 With a key empty its source is simply not configured (`/free-tokens` shows
@@ -217,20 +218,34 @@ which sources are configured; with none configured `run` answers
 `ok: false`, `error: "not_configured"`). For a one-off check the admin may
 pass their own provider key in the ephemeral `X-Provider-Key` request header
 (`check`, `run`, `verify`); it is never logged, stored or returned. `run`
-also accepts `timeout` (seconds) for one call.
+also accepts `timeout` (seconds) for one call. When `AIGAMERIA_ADMIN_TOKEN`
+is set, `run`/`check`/`revalidate`/`verify` require the matching
+`X-Admin-Token` header (the page asks once and keeps it in `sessionStorage`);
+keys are never written to code, logs, the ledger, health output or responses
+(provider error text is scrubbed by `redact_secrets()`, the Redis URL in the
+log by `redact_url()`).
+
+The ledger and health are stored in Redis without expiry (`ttl=0`) and the
+dedicated Redis runs `--maxmemory-policy volatile-lru`, so only expiring
+cache answers are evicted; Compose keeps them in the `aigameria-adk-redis-data`
+volume (`--appendonly yes`, `--save 60 1`). The v1 flat DeepSeek ledger is
+migrated on read.
 
 | Method | Path (public) | Container | Purpose |
 |---|---|---|---|
+| GET | `/aigameria-ai/health` | `/health` | liveness + free-tokens health summary |
+| GET | `/aigameria-ai/health/nvidia` | `/health/nvidia` | production readiness of NVIDIA source #2 (no network call, no key values) |
 | GET | `/aigameria-ai/free-tokens` | `/free-tokens` | admin page: totals, sources, models, health, history |
 | GET | `/aigameria-ai/api/v1/free-tokens` | `/api/v1/free-tokens` | snapshot: per-provider usage (live/baseline/total), health, NVIDIA registry |
 | GET | `/aigameria-ai/api/v1/free-tokens/models` | `/api/v1/free-tokens/models` | NVIDIA active + diagnostic registry with health |
 | POST | `/aigameria-ai/api/v1/free-tokens/run` | `/api/v1/free-tokens/run` | one routed request (exact usage recorded) |
 | POST | `/aigameria-ai/api/v1/free-tokens/check` | `/api/v1/free-tokens/check` | live availability check now |
 | POST | `/aigameria-ai/api/v1/free-tokens/revalidate` | `/api/v1/free-tokens/revalidate` | one bounded revalidation tick |
-| POST | `/aigameria-ai/api/v1/free-tokens/verify` | `/api/v1/free-tokens/verify` | real HTTP acceptance check of NVIDIA (7 calls) |
+| POST | `/aigameria-ai/api/v1/free-tokens/verify` | `/api/v1/free-tokens/verify` | real HTTP acceptance check of NVIDIA (7 calls, bounded by `AIGAMERIA_NVIDIA_VERIFY_BUDGET`) |
 | GET | `/aigameria-ai/api/v1/free-tokens/email` | `/api/v1/free-tokens/email` | email draft with the exact per-provider totals (nothing sent) |
 
 ```bash
+curl -s https://<domain>/aigameria-ai/health/nvidia | jq .status, .eligible_models, .circuits_open
 curl -s https://<domain>/aigameria-ai/api/v1/free-tokens | jq '.totals, (.sources[] | {provider, configured, usage})'
 curl -s https://<domain>/aigameria-ai/api/v1/free-tokens/models | jq '.active_count, .diagnostic_count, .baseline'
 curl -s -X POST https://<domain>/aigameria-ai/api/v1/free-tokens/run \
@@ -240,18 +255,23 @@ curl -s -X POST https://<domain>/aigameria-ai/api/v1/free-tokens/verify | jq .ok
 ```
 
 A DeepSeek deep search run takes up to ~180s (`AIGAMERIA_DEEPSEEK_TIMEOUT`);
-the Nginx snippet gives `/aigameria-ai/api/v1/free-tokens/` a 200s read
+verify is bounded by `AIGAMERIA_NVIDIA_VERIFY_BUDGET` (150s) + discovery.
+The Nginx snippet gives `/aigameria-ai/api/v1/free-tokens/` a 200s read
 timeout. Re-copy `deploy/nginx/aigameria-ai.conf` and reload Nginx once for
-the new routes.
+the new routes. A deploy keeps a rollback backup (see
+[`docs/DEPLOY-NVIDIA.md`](./docs/DEPLOY-NVIDIA.md) and
+`scripts/rollback_vps.sh`).
 
 **Tests.** Offline: `pytest -q tests/test_offline.py tests/test_token_providers.py`
-(fake transport, no network). Live NVIDIA: `tests/test_nvidia_live.py` runs
-real HTTP against integrate.api.nvidia.com when `NVIDIA_API_KEY` (or
-`AIGAMERIA_NVIDIA_API_KEY`) is set and skips otherwise; the GitHub Actions
-workflow `.github/workflows/nvidia-source2.yml` runs both (live needs the
-`NVIDIA_API_KEY` repository secret). The admin page's
-«تأیید زندهٔ NVIDIA» button calls the same acceptance check on the server
-(`POST /api/v1/free-tokens/verify`) and shows the exact evidence.
+(fake transport, no network). Redis persistence: `tests/test_redis_live.py`
+runs against a real Redis in the CI `redis` job (service `redis:7-alpine`;
+skipped when `AIGAMERIA_TEST_REDIS_URL` is not set). Live NVIDIA:
+`tests/test_nvidia_live.py` runs real HTTP against integrate.api.nvidia.com
+when `NVIDIA_API_KEY` (or `AIGAMERIA_NVIDIA_API_KEY`) is set and skips
+otherwise; the GitHub Actions workflow `.github/workflows/nvidia-source2.yml`
+runs all three (live needs the `NVIDIA_API_KEY` repository secret). The admin
+page's «تأیید زندهٔ NVIDIA» button calls the same acceptance check on the
+server (`POST /api/v1/free-tokens/verify`) and shows the exact evidence.
 
 ## Deploy on the VPS (isolated from gaming-ai-router)
 

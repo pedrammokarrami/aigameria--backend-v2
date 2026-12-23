@@ -397,13 +397,33 @@ details summary{cursor:pointer}
     }
   }
 
+  function adminHeaders(base) {
+    var headers = base || {};
+    var token = "";
+    try { token = sessionStorage.getItem("aigameria.admin") || ""; } catch (e) { token = ""; }
+    if (token) { headers["X-Admin-Token"] = token; }
+    return headers;
+  }
+
   async function postJson(path, body) {
-    var options = { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json" } };
-    if (body !== undefined) { options.body = JSON.stringify(body); }
-    var res = await fetch(path, options);
-    var data = null;
-    try { data = await res.json(); } catch (e) { data = { ok: false, error: "bad json" }; }
-    return { status: res.status, data: data || {} };
+    var tried = 0;
+    while (true) {
+      var options = { method: "POST", headers: adminHeaders({ "Content-Type": "application/json", Accept: "application/json" }) };
+      if (body !== undefined) { options.body = JSON.stringify(body); }
+      var res = await fetch(path, options);
+      if (res.status === 401 && tried === 0) {
+        var given = window.prompt("رمز ادمین (X-Admin-Token) را وارد کن:");
+        if (given) {
+          try { sessionStorage.setItem("aigameria.admin", given); } catch (e) { /* ignore */ }
+          tried = 1;
+          continue;
+        }
+      }
+      var data = null;
+      try { data = await res.json(); } catch (e) { data = { ok: false, error: "bad json" }; }
+      if (res.status === 401 && data && data.detail) { data = { ok: false, error: String(data.detail) }; }
+      return { status: res.status, data: data || {} };
+    }
   }
 
   function showAction(title, data) {

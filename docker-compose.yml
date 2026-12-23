@@ -13,8 +13,10 @@ services:
       - "yes"
       - --maxmemory
       - 256mb
+      # volatile-lru: only keys with a TTL (answers) are evicted under memory
+      # pressure; the exact-token ledger and health keys have no expiry.
       - --maxmemory-policy
-      - allkeys-lru
+      - volatile-lru
     volumes:
       - aigameria-adk-redis-data:/data
     restart: unless-stopped

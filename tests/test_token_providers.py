@@ -7,6 +7,7 @@ from typing import Any, List
 
 import httpx
 
+from app.cache import ResponseCache, redact_url
 from app.config import Settings
 from app.free_tokens import FreeTokenReservoir
 from app.token_providers import (
@@ -24,6 +25,7 @@ from app.token_providers import (
     nvidia_model_spec,
     nvidia_routes,
     parse_usage,
+    redact_secrets,
 )
 
 
@@ -989,3 +991,213 @@ def test_exact_usage_fields_are_always_present_in_snapshot() -> None:
         field: snap["totals"]["live"][field] + snap["totals"]["baseline"][field]
         for field in USAGE_FIELDS
     }
+
+
+# -- production hardening: secrets, persistence, readiness -------------------
+class _RedisProbe:
+    """A tiny stand-in for the redis client to inspect TTL handling."""
+
+    def __init__(self) -> None:
+        self.values: dict[str, Any] = {}
+        self.expiry: dict[str, Any] = {}
+
+    async def set(self, key: str, value: Any, ex: Any = None) -> None:
+        self.values[key] = value
+        self.expiry[key] = ex
+
+    async def get(self, key: str) -> Any:
+        return self.values.get(key)
+
+    async def delete(self, key: str) -> None:
+        self.values.pop(key, None)
+        self.expiry.pop(key, None)
+
+    async def ttl(self, key: str) -> int:
+        if key not in self.values:
+            return -2
+        return -1 if self.expiry.get(key) is None else int(self.expiry[key])
+
+    async def ping(self) -> bool:
+        return True
+
+    async def aclose(self) -> None:
+        pass
+
+
+def test_redact_secrets_strips_full_and_masked_key_fragments() -> None:
+    text = (
+        "Authentication Fails, Your api key: ****26ee is invalid "
+        "(nvapi-ABCDEF1234567890 and sk-abcdef1234567890)"
+    )
+    out = redact_secrets(text)
+    assert "26ee" not in out
+    assert "nvapi-ABCDEF1234567890" not in out
+    assert "sk-abcdef1234567890" not in out
+    assert "[redacted-key]" in out
+    assert "api key: [redacted]" in out
+    assert redact_secrets("nothing to hide here") == "nothing to hide here"
+    # ordinary words that merely contain "sk-" are left alone
+    assert redact_secrets("task-management guide") == "task-management guide"
+
+
+def test_error_text_never_carries_a_key_value() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={
+                "error": {
+                    "message": "Authentication Fails, Your api key: ****26ee is invalid",
+                    "type": "authentication_error",
+                }
+            },
+        )
+
+    async def scenario() -> Any:
+        settings = _settings(nvidia_api_key="nvapi-SECRETVALUE1234567890")
+        cache = _FakeCache()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            reservoir = FreeTokenReservoir(settings, client, cache)
+            result = await reservoir.run(
+                prompt="hi", provider=NVIDIA, model="nvidia/nemotron-3-ultra-550b-a55b",
+                task="chat", failover=False,
+            )
+            snap = await reservoir.snapshot()
+        return result, snap, cache
+
+    result, snap, cache = asyncio.run(scenario())
+    assert result["error_class"] == "auth"
+    blob = json.dumps({"result": result, "snap": snap, "cache": cache.data})
+    assert "SECRETVALUE1234567890" not in blob
+    assert "nvapi-" not in blob
+    assert "26ee" not in blob
+    assert "[redacted]" in result["error"]
+
+
+def test_redact_url_hides_redis_credentials() -> None:
+    assert redact_url("redis://:s3cret@redis:6379/3") == "redis://:***@redis:6379/3"
+    assert (
+        redact_url("redis://user:s3cret@redis:6379/3")
+        == "redis://user:***@redis:6379/3"
+    )
+    assert redact_url("redis://redis:6379/3") == "redis://redis:6379/3"
+    assert redact_url("not a url") == "not a url"
+
+
+def test_ledger_and_health_keys_are_kept_without_expiry() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=_nvidia_reply(content="ok"))
+
+    async def scenario() -> Any:
+        settings = _settings(
+            nvidia_api_key="local-test-value",
+            redis_prefix="ttl_adk:",
+        )
+        cache = ResponseCache(settings)
+        probe = _RedisProbe()
+        cache._redis = probe
+        cache._redis_ok = True
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            reservoir = FreeTokenReservoir(settings, client, cache)
+            result = await reservoir.run(
+                prompt="hi", provider=NVIDIA, model="nvidia/nemotron-3-ultra-550b-a55b",
+                task="chat", failover=False,
+            )
+            ledger_ttl = await cache.ttl(settings.redis_prefix + "free_tokens:ledger")
+            health_ttl = await cache.ttl(settings.redis_prefix + "free_tokens:health")
+        await cache.set_json("answer:demo", {"ok": True})
+        answer_ttl = await cache.ttl("answer:demo")
+        return result, ledger_ttl, health_ttl, answer_ttl
+
+    result, ledger_ttl, health_ttl, answer_ttl = asyncio.run(scenario())
+    assert result["ok"] is True
+    # ttl=0 = stored without expiry (kept out of volatile-lru eviction)
+    assert ledger_ttl == -1
+    assert health_ttl == -1
+    # ordinary cache entries keep the shared ttl
+    assert answer_ttl > 0
+
+
+def test_nvidia_health_not_configured_without_a_key(monkeypatch: Any) -> None:
+    _clear_key_env(monkeypatch)
+
+    async def scenario() -> Any:
+        async with httpx.AsyncClient() as client:
+            reservoir = FreeTokenReservoir(_settings(), client, _FakeCache())
+            return await reservoir.nvidia_health()
+
+    health = asyncio.run(scenario())
+    assert health["ok"] is True
+    assert health["status"] == "not_configured"
+    assert health["configured"] is False
+    assert health["active_models"] == 7
+    assert health["diagnostic_models"] == 26
+    assert health["baseline"]["total_tokens"] == 291
+    assert health["eligible_models"] == 7
+    blob = json.dumps(health).lower()
+    assert "api_key" not in blob
+    assert "nvapi-" not in blob
+
+
+def test_nvidia_health_is_ok_when_the_active_models_are_eligible() -> None:
+    async def scenario() -> Any:
+        async with httpx.AsyncClient() as client:
+            reservoir = FreeTokenReservoir(
+                _settings(nvidia_api_key="local-test-value"), client, _FakeCache()
+            )
+            return await reservoir.nvidia_health()
+
+    health = asyncio.run(scenario())
+    assert health["ok"] is True
+    assert health["status"] == "ok"
+    assert health["configured"] is True
+    assert health["eligible_models"] == 7
+    assert health["circuits_open"] == 0
+    assert health["models"] == {
+        "healthy": 0,
+        "unverified": 7,
+        "degraded": 0,
+        "unavailable": 0,
+    }
+    blob = json.dumps(health).lower()
+    assert "api_key" not in blob
+    assert "local-test-value" not in blob
+
+
+def test_nvidia_health_is_degraded_after_one_model_opens_its_circuit() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "status": 400,
+                "title": "Bad Request",
+                "detail": "Function id 'x': DEGRADED function cannot be invoked",
+            },
+        )
+
+    async def scenario() -> Any:
+        settings = _settings(nvidia_api_key="local-test-value")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            reservoir = FreeTokenReservoir(settings, client, _FakeCache())
+            await reservoir.run(
+                prompt="hi", provider=NVIDIA, model="nvidia/nemotron-3-ultra-550b-a55b",
+                task="chat", max_tokens=32, failover=False,
+            )
+            return await reservoir.nvidia_health()
+
+    health = asyncio.run(scenario())
+    assert health["ok"] is True
+    assert health["status"] == "degraded"
+    assert health["circuits_open"] == 1
+    assert health["eligible_models"] == 6
+    assert health["models"]["unavailable"] == 1
+
+
+def test_admin_token_guard() -> None:
+    from app.main import _admin_ok
+
+    assert _admin_ok(None, "") is True
+    assert _admin_ok("anything", "") is True
+    assert _admin_ok(None, "s3cret") is False
+    assert _admin_ok("wrong", "s3cret") is False
+    assert _admin_ok("s3cret", "s3cret") is True
+    assert _admin_ok(" s3cret ", "s3cret") is True

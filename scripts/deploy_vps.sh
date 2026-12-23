@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
 # Deploy the Aigameria ADK backend to /opt/aigameria-adk-backend on the VPS.
 #
-# Run it ON the VPS from the repository checkout:
+# Run it ON the VPS from the repository checkout of the approved commit:
 #   sudo bash scripts/deploy_vps.sh
 #
 # It never touches other services: the backend gets its own Compose project,
-# its own Redis container, its own loopback port (8095) and its own Nginx snippet.
+# its own Redis container, its own loopback port (8095) and its own Nginx
+# snippet. Before changing anything it keeps a root-only copy of the current
+# target directory (including its .env) under /opt/aigameria-backend-backups,
+# and scripts/rollback_vps.sh restores it.
 set -euo pipefail
 
 TARGET_DIR="${AIGAMERIA_TARGET_DIR:-/opt/aigameria-adk-backend}"
+BACKUP_ROOT="${AIGAMERIA_BACKUP_DIR:-/opt/aigameria-backend-backups}"
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NGINX_SNIPPET="/etc/nginx/snippets/aigameria-ai.conf"
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+BACKUP_DIR="${BACKUP_ROOT}/${STAMP}"
 
 log() { printf '\n[deploy] %s\n' "$*"; }
 
@@ -20,7 +26,17 @@ else
   SUDO="sudo"
 fi
 
-log "1/6 preparing ${TARGET_DIR}"
+log "0/8 backup of the current deployment -> ${BACKUP_DIR}"
+if [ -f "$TARGET_DIR/docker-compose.yml" ]; then
+  $SUDO mkdir -p "$BACKUP_DIR"
+  $SUDO chmod 700 "$BACKUP_ROOT" "$BACKUP_DIR"
+  $SUDO rsync -a "$TARGET_DIR"/ "$BACKUP_DIR"/
+  log "rollback: sudo bash ${TARGET_DIR}/scripts/rollback_vps.sh ${BACKUP_DIR}"
+else
+  log "no current deployment found; nothing to back up"
+fi
+
+log "1/8 preparing ${TARGET_DIR}"
 $SUDO mkdir -p "$TARGET_DIR"
 if [ "$(cd "$SOURCE_DIR" && pwd -P)" != "$(cd "$TARGET_DIR" && pwd -P)" ]; then
   $SUDO rsync -a --delete \
@@ -33,12 +49,18 @@ if [ ! -f "$TARGET_DIR/.env" ]; then
   $SUDO cp "$TARGET_DIR/.env.example" "$TARGET_DIR/.env"
   log "created $TARGET_DIR/.env from .env.example (review it before production)"
 fi
+if ! $SUDO grep -q '^AIGAMERIA_ADMIN_TOKEN=.' "$TARGET_DIR/.env"; then
+  log "WARNING: AIGAMERIA_ADMIN_TOKEN is empty; the Free Tokens admin endpoints stay open"
+fi
+if ! $SUDO grep -q '^AIGAMERIA_NVIDIA_API_KEY=.' "$TARGET_DIR/.env"; then
+  log "note: AIGAMERIA_NVIDIA_API_KEY is empty; NVIDIA source #2 stays keyless (not configured)"
+fi
 
-log "2/6 building and starting the isolated stack"
+log "2/8 building and starting the isolated stack"
 cd "$TARGET_DIR"
 $SUDO docker compose up -d --build
 
-log "3/6 waiting for /health"
+log "3/8 waiting for /health"
 healthy=0
 for _ in $(seq 1 60); do
   if curl -fsS --max-time 5 http://127.0.0.1:8095/health >/dev/null 2>&1; then
@@ -55,7 +77,15 @@ fi
 curl -fsS http://127.0.0.1:8095/health
 printf '\n'
 
-log "4/6 installing the Nginx snippet"
+log "3b/8 production health of NVIDIA source #2"
+curl -fsS --max-time 10 http://127.0.0.1:8095/health/nvidia
+printf '\n'
+
+log "3c/8 Free Tokens Repository API (real state, no network call)"
+curl -fsS --max-time 15 http://127.0.0.1:8095/api/v1/free-tokens \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print("ok=", d.get("ok"), "sources=", [(s["provider"], s["configured"]) for s in d.get("sources", [])], "live_total=", d["totals"]["live"]["total_tokens"], "baseline_total=", d["totals"]["baseline"]["total_tokens"])'
+
+log "4/8 installing the Nginx snippet"
 if [ -d /etc/nginx/snippets ]; then
   $SUDO cp "$TARGET_DIR/deploy/nginx/aigameria-ai.conf" "$NGINX_SNIPPET"
   log "installed $NGINX_SNIPPET"
@@ -66,11 +96,13 @@ else
   log "no /etc/nginx/snippets directory found; skipping Nginx installation"
 fi
 
-log "5/6 live end-to-end smoke test"
+log "5/8 live end-to-end smoke test"
 python3 "$TARGET_DIR/scripts/smoke_test.py" --base http://127.0.0.1:8095
 
-log "5b/6 live curl evidence (Persian + English, raw JSON saved)"
+log "5b/8 live curl evidence (Persian + English, raw JSON saved)"
 bash "$TARGET_DIR/scripts/live_curl_tests.sh" http://127.0.0.1:8095 || true
 
-log "6/6 done. Container state:"
+log "6/8 done. Container state:"
 $SUDO docker compose ps
+log "backup kept at: ${BACKUP_DIR}"
+log "rollback: sudo bash ${TARGET_DIR}/scripts/rollback_vps.sh ${BACKUP_DIR}"

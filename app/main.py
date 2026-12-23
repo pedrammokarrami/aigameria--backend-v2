@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import time
 import uuid
@@ -132,6 +133,22 @@ def _services() -> SimpleNamespace:
     return app.state.services
 
 
+def _admin_ok(token: Optional[str], expected: Optional[str] = None) -> bool:
+    """No admin_token set = open (as before); set = the header must match."""
+    secret = (
+        expected if expected is not None else (get_settings().admin_token or "")
+    ).strip()
+    if not secret:
+        return True
+    given = (token or "").strip()
+    return bool(given) and hmac.compare_digest(given, secret)
+
+
+def _require_admin(token: Optional[str]) -> None:
+    if not _admin_ok(token):
+        raise HTTPException(status_code=401, detail="admin token required")
+
+
 @app.get("/")
 async def root() -> Dict[str, Any]:
     services = _services()
@@ -166,6 +183,12 @@ async def health() -> Dict[str, Any]:
         "inflight": services.pipeline.singleflight.inflight_count,
         "diagnostics": recent_diagnostics(5),
     }
+
+
+@app.get("/health/nvidia")
+async def health_nvidia() -> Dict[str, Any]:
+    """Production readiness of NVIDIA source #2 (never returns key values)."""
+    return await _services().free_tokens.nvidia_health()
 
 
 @app.get("/api/v1/diagnostics")
@@ -412,12 +435,15 @@ async def free_tokens_models() -> Dict[str, Any]:
 async def free_tokens_run(
     req: FreeTokensRequest,
     x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
 ) -> Dict[str, Any]:
     """Route one request to a healthy model and record its exact usage.
 
     A caller may pass their own provider key in the ephemeral X-Provider-Key
     header for this one request; it is never logged, stored or returned.
+    When AIGAMERIA_ADMIN_TOKEN is set, X-Admin-Token must match it.
     """
+    _require_admin(x_admin_token)
     return await _services().free_tokens.run(
         prompt=req.prompt,
         language=req.language,
@@ -434,26 +460,34 @@ async def free_tokens_run(
 @app.post("/api/v1/free-tokens/check")
 async def free_tokens_check(
     x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
 ) -> Dict[str, Any]:
     """Live availability check now: GET /models for every configured provider."""
+    _require_admin(x_admin_token)
     return await _services().free_tokens.check_live(key=x_provider_key)
 
 
 @app.post("/api/v1/free-tokens/revalidate")
-async def free_tokens_revalidate() -> Dict[str, Any]:
+async def free_tokens_revalidate(
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
+) -> Dict[str, Any]:
     """Run one bounded revalidation tick (discovery + at most N due probes)."""
+    _require_admin(x_admin_token)
     return await _services().free_tokens.revalidate()
 
 
 @app.post("/api/v1/free-tokens/verify")
 async def free_tokens_verify(
     x_provider_key: Optional[str] = Header(default=None, alias="X-Provider-Key"),
+    x_admin_token: Optional[str] = Header(default=None, alias="X-Admin-Token"),
 ) -> Dict[str, Any]:
     """Real HTTP acceptance check of NVIDIA: one live call per active model.
 
     The X-Provider-Key header may carry the key for this one check; it is
-    never logged, stored or returned.
+    never logged, stored or returned. When AIGAMERIA_ADMIN_TOKEN is set,
+    X-Admin-Token must match it.
     """
+    _require_admin(x_admin_token)
     return await _services().free_tokens.verify_nvidia(key=x_provider_key)
 
 

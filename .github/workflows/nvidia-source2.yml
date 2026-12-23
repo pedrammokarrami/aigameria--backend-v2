@@ -23,6 +23,31 @@ jobs:
       - name: Offline tests (no network, no key)
         run: pytest -q tests/test_offline.py tests/test_token_providers.py
 
+  redis:
+    runs-on: ubuntu-latest
+    env:
+      PYTHONPATH: .
+      AIGAMERIA_TEST_REDIS_URL: redis://127.0.0.1:6379/3
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: pip install -r requirements-dev.txt "redis>=5,<7"
+      - name: Redis-backed ledger and health persistence tests
+        run: pytest -q -s tests/test_redis_live.py
+
   nvidia-live:
     runs-on: ubuntu-latest
     needs: offline

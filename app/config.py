@@ -138,7 +138,18 @@ class Settings(BaseSettings):
     nvidia_revalidate_interval: float = 21600.0
     nvidia_revalidate_batch: int = 3
     nvidia_revalidation_enabled: bool = True
+    nvidia_verify_budget: float = 150.0
     free_tokens_failover: bool = True
+
+    # ------------------------------------------------------------------
+    # Production hardening.
+    #
+    # admin_token guards the mutating Free Tokens admin endpoints
+    # (run/check/revalidate/verify) through the X-Admin-Token header.
+    # Empty = no extra guard (the public page keeps working as before).
+    # The token is never written to a file, logged or returned.
+    # ------------------------------------------------------------------
+    admin_token: str = ""
 
     cors_origins: str = "*"
 

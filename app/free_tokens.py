@@ -254,10 +254,12 @@ class FreeTokenReservoir:
     async def _save(self, ledger: Dict[str, Any]) -> None:
         ledger["updated_at"] = _now()
         self._memory = ledger
+        # ttl=0 keeps the ledger in Redis without expiry, so cache eviction
+        # under memory pressure never loses the exact token counters.
         await self.cache.set_json(
             self.settings.redis_prefix + LEDGER_KEY,
             ledger,
-            ttl=self.settings.exact_cache_ttl * 30,
+            ttl=0,
         )
 
     async def _record_attempt(
@@ -480,6 +482,75 @@ class FreeTokenReservoir:
                 }
             )
         return {"sources": sources, "revalidation": state.get("revalidation") or {}}
+
+    async def nvidia_health(self) -> Dict[str, Any]:
+        """Production readiness of NVIDIA source #2 (never holds key values).
+
+        status: "ok" when at least one active model is eligible, "degraded"
+        when the key is set but every active model's circuit is open,
+        "unavailable" when some are open and none is eligible, and
+        "not_configured" when no key is set (the keyless service still
+        answers from the other providers).
+        """
+        state = await self.health.load()
+        now = time.time()
+        bucket = self.health.provider_bucket(state, NVIDIA)
+        counts = {"healthy": 0, "unverified": 0, "degraded": 0, "unavailable": 0}
+        circuits_open = 0
+        eligible = 0
+        for spec in NVIDIA_ACTIVE_MODELS:
+            entry = self.health.peek(state, NVIDIA, spec["model"])
+            status = str(entry.get("status") or "unverified")
+            if status in counts:
+                counts[status] += 1
+            if float(entry.get("circuit_open_until") or 0.0) > now:
+                circuits_open += 1
+            if self.health.eligible(state, NVIDIA, spec["model"], now):
+                eligible += 1
+        configured = self.providers[NVIDIA].configured
+        if not configured:
+            overall = "not_configured"
+        elif eligible <= 0:
+            overall = "unavailable" if circuits_open >= len(NVIDIA_ACTIVE_MODELS) else "degraded"
+        elif circuits_open > 0 or counts["unavailable"] > 0 or counts["degraded"] > 0:
+            overall = "degraded"
+        else:
+            overall = "ok"
+        summary = await self.usage_summary()
+        usage = summary["providers"].get(NVIDIA, {}).get("usage", {})
+        revalidation = state.get("revalidation") or {}
+        return {
+            "ok": overall in ("ok", "degraded", "not_configured"),
+            "status": overall,
+            "provider": NVIDIA,
+            "source_id": 2,
+            "configured": configured,
+            "active_models": len(NVIDIA_ACTIVE_MODELS),
+            "diagnostic_models": len(NVIDIA_DIAGNOSTIC_MODELS),
+            "models": counts,
+            "eligible_models": eligible,
+            "circuits_open": circuits_open,
+            "discovery": {
+                "last_check_at": str(bucket.get("last_discovery_at") or ""),
+                "listed_count": _int(bucket.get("listed_count")),
+                "error": str(bucket.get("discovery_error") or ""),
+            },
+            "revalidation": {
+                "enabled": bool(self.settings.nvidia_revalidation_enabled),
+                "interval_s": float(self.settings.nvidia_revalidate_interval),
+                "batch": int(self.settings.nvidia_revalidate_batch),
+                "last_tick_at": str(revalidation.get("last_tick_at") or ""),
+                "last_tick_ok": bool(revalidation.get("last_tick_ok")),
+                "last_tick_probes": _int(revalidation.get("last_tick_probes")),
+            },
+            "baseline": {
+                **nvidia_baseline(),
+                "measured_at": NVIDIA_VERIFIED_AT,
+                "note": NVIDIA_BASELINE_NOTE,
+            },
+            "usage": usage,
+            "checked_at": _now(),
+        }
 
     # -- routing ---------------------------------------------------------
     async def _plan(
@@ -814,6 +885,8 @@ class FreeTokenReservoir:
                 ),
             }
         started = time.perf_counter()
+        budget = max(10.0, float(self.settings.nvidia_verify_budget))
+        deadline = started + budget
         discovery = await provider.discover(key=key)
         await self.health.record_discovery(
             NVIDIA,
@@ -848,12 +921,44 @@ class FreeTokenReservoir:
         models_report: List[Dict[str, Any]] = []
         for spec in NVIDIA_ACTIVE_MODELS:
             model = spec["model"]
+            remaining = deadline - time.perf_counter()
+            if remaining <= 2.0:
+                zero = {name: 0 for name in USAGE_FIELDS}
+                checks.append(
+                    {
+                        "check": f"model {model}",
+                        "ok": False,
+                        "status": 0,
+                        "error_class": "budget_exhausted",
+                        "error": "verify budget exhausted before this model",
+                        "usage": zero,
+                    }
+                )
+                models_report.append(
+                    {
+                        "model": model,
+                        "ok": False,
+                        "status": 0,
+                        "error_class": "budget_exhausted",
+                        "error": "verify budget exhausted before this model",
+                        "usage": zero,
+                        "reasoning_only": False,
+                        "visible_chars": 0,
+                        "finish_reason": "",
+                        "elapsed_ms": 0,
+                        "recorded": False,
+                        "invariants": {},
+                        "capabilities": dict(spec["capabilities"]),
+                        "baseline": dict(spec["baseline"]),
+                    }
+                )
+                continue
             res = await provider.complete(
                 model=model,
                 prompt=NVIDIA_VERIFY_PROMPT,
                 language="en",
                 max_tokens=64,
-                timeout=self.settings.nvidia_verify_timeout,
+                timeout=min(float(self.settings.nvidia_verify_timeout), max(2.0, remaining)),
                 key=key,
             )
             usage = res.usage if isinstance(res.usage, dict) else parse_usage(NVIDIA, {})

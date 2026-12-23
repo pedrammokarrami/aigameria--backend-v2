@@ -19,6 +19,21 @@ from .utils import normalize_text
 log = logging.getLogger(__name__)
 
 
+def redact_url(url: str) -> str:
+    """Hide any credentials in a connection URL before it is logged."""
+    text = str(url or "")
+    scheme, sep, rest = text.partition("://")
+    if not sep:
+        return text
+    userinfo, at, host = rest.partition("@")
+    if not at:
+        return text
+    if ":" in userinfo:
+        user, _, _ = userinfo.partition(":")
+        return f"{scheme}://{user}:***@{host}"
+    return f"{scheme}://***@{host}"
+
+
 def digest(*parts: str) -> str:
     """Stable short hash of normalized parts, used for cache keys."""
     hasher = hashlib.sha256()
@@ -92,7 +107,7 @@ class ResponseCache:
             self._redis_ok = True
             log.info(
                 "redis cache connected (%s, prefix=%s)",
-                self.settings.redis_url,
+                redact_url(self.settings.redis_url),
                 self.settings.redis_prefix,
             )
             return True
@@ -143,6 +158,12 @@ class ResponseCache:
             return None
 
     async def set_json(self, key: str, value: Any, ttl: Optional[int] = None) -> None:
+        """Store a JSON value; ttl=0 keeps the key without expiry (the ledger).
+
+        A positive ttl expires the key; ttl=None uses the shared answer ttl.
+        With redis `volatile-lru`, the ledger and health keys (no expiry) are
+        never evicted by memory pressure, only the expiring cache entries are.
+        """
         if self._redis is None:
             return
         try:
@@ -151,7 +172,12 @@ class ResponseCache:
             log.debug("could not serialize cache value for %s: %s", key, exc)
             return
         try:
-            await self._redis.set(key, payload, ex=int(ttl or self.settings.shared_cache_ttl))
+            if ttl is not None and int(ttl) <= 0:
+                await self._redis.set(key, payload)
+            else:
+                await self._redis.set(
+                    key, payload, ex=int(ttl or self.settings.shared_cache_ttl)
+                )
         except Exception as exc:  # pragma: no cover
             log.debug("redis set failed for %s: %s", key, exc)
 
@@ -162,3 +188,12 @@ class ResponseCache:
             await self._redis.delete(key)
         except Exception:  # pragma: no cover
             pass
+
+    async def ttl(self, key: str) -> int:
+        """Seconds until a key expires: -1 no expiry, -2 missing, -3 unavailable."""
+        if self._redis is None:
+            return -3
+        try:
+            return int(await self._redis.ttl(key))
+        except Exception:  # pragma: no cover
+            return -3

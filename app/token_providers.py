@@ -23,6 +23,7 @@ import asyncio
 import datetime as _datetime
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -95,6 +96,23 @@ def _int(value: Any) -> int:
     except (TypeError, ValueError):
         return 0
     return number if number > 0 else 0
+
+
+_SECRET_KEY_RE = re.compile(r"(?i)\b(?:nvapi|sk)-[A-Za-z0-9_\-]{6,}")
+_SECRET_MASK_RE = re.compile(r"(?i)(api key:\s*)\*+[A-Za-z0-9]+")
+
+
+def redact_secrets(text: Any) -> str:
+    """Strip provider key material from any error text before it is kept.
+
+    Removes full key shapes (nvapi-..., sk-...) and masked echoes such as
+    "Your api key: ****26ee is invalid", so logs, ledgers, health entries and
+    API responses never carry a key or a key fragment.
+    """
+    out = str(text or "")
+    out = _SECRET_KEY_RE.sub("[redacted-key]", out)
+    out = _SECRET_MASK_RE.sub(r"\1[redacted]", out)
+    return out
 
 
 def _float(value: Any) -> float:
@@ -656,10 +674,12 @@ class HealthTracker:
     async def save(self, state: Dict[str, Any]) -> None:
         state["updated_at"] = _now()
         self._memory = state
+        # ttl=0 keeps the health/circuit state in Redis without expiry, so
+        # memory pressure (volatile-lru) never evicts it.
         await self.cache.set_json(
             self.settings.redis_prefix + HEALTH_KEY,
             state,
-            ttl=self.settings.exact_cache_ttl * 30,
+            ttl=0,
         )
 
     def _fresh_state(self) -> Dict[str, Any]:
@@ -1209,7 +1229,7 @@ class DeepSeekProvider(TokenProvider):
                 status=0,
                 elapsed_ms=int((time.perf_counter() - started) * 1000),
                 usage=zero,
-                error=str(exc)[:300] or "timeout",
+                error=redact_secrets(str(exc)[:300] or "timeout"),
                 error_class="timeout",
             )
         except Exception as exc:  # noqa: BLE001
@@ -1220,7 +1240,7 @@ class DeepSeekProvider(TokenProvider):
                 status=0,
                 elapsed_ms=int((time.perf_counter() - started) * 1000),
                 usage=zero,
-                error=str(exc)[:400],
+                error=redact_secrets(str(exc)[:400]),
                 error_class="network",
             )
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -1250,14 +1270,18 @@ class DeepSeekProvider(TokenProvider):
         error_text = ""
         error_class = ""
         if response.status_code >= 400:
-            error_text = str(
-                error_obj.get("message")
-                or response.text[:300]
-                or f"HTTP {response.status_code}"
+            error_text = redact_secrets(
+                str(
+                    error_obj.get("message")
+                    or response.text[:300]
+                    or f"HTTP {response.status_code}"
+                )
             )
             error_class = classify_failure(response.status_code, error_text)
         elif error_obj:
-            error_text = str(error_obj.get("message") or "generation failed")
+            error_text = redact_secrets(
+                str(error_obj.get("message") or "generation failed")
+            )
             error_class = "generation_failed"
         elif not answer_text and not reasoning_only:
             error_text = "the model returned an empty answer"
@@ -1413,9 +1437,8 @@ class NvidiaProvider(TokenProvider):
             )
         cap = max(16, int(self.settings.nvidia_max_tokens_cap))
         budget = max(16, min(int(max_tokens or self.settings.nvidia_max_tokens), cap))
-        request_timeout = httpx.Timeout(
-            float(timeout or self.settings.nvidia_timeout), connect=10.0
-        )
+        time_limit = max(1.0, float(timeout or self.settings.nvidia_timeout))
+        deadline = started + time_limit
         headers = {
             "Authorization": f"Bearer {secret}",
             "Content-Type": "application/json",
@@ -1432,7 +1455,23 @@ class NvidiaProvider(TokenProvider):
         # Two calls at most: when the whole budget went into reasoning the
         # reply is empty; retry once with a doubled budget so the caller gets
         # visible text. Both calls are billed and their exact usage is summed.
+        # The whole pair shares one deadline of `timeout` seconds.
         for attempt in range(2):
+            remaining = deadline - time.perf_counter()
+            if remaining <= 1.5:
+                error_class = "timeout"
+                error_text = "per-call time budget exhausted"
+                calls.append(
+                    {
+                        "budget": budget,
+                        "status": 0,
+                        "ms": 0,
+                        "error_class": error_class,
+                        "error": error_text,
+                    }
+                )
+                break
+            request_timeout = httpx.Timeout(remaining, connect=min(10.0, remaining))
             payload = {
                 "model": chosen,
                 "messages": [
@@ -1450,7 +1489,7 @@ class NvidiaProvider(TokenProvider):
                 )
             except httpx.TimeoutException as exc:
                 error_class = "timeout"
-                error_text = str(exc)[:300] or "timeout"
+                error_text = redact_secrets(str(exc)[:300] or "timeout")
                 calls.append(
                     {
                         "budget": budget,
@@ -1463,7 +1502,7 @@ class NvidiaProvider(TokenProvider):
                 break
             except Exception as exc:  # noqa: BLE001
                 error_class = "network"
-                error_text = str(exc)[:300]
+                error_text = redact_secrets(str(exc)[:300])
                 calls.append(
                     {
                         "budget": budget,
@@ -1508,8 +1547,9 @@ class NvidiaProvider(TokenProvider):
                 }
             )
             if status >= 400 or error_obj:
-                error_text = str(error_obj.get("message") or "")[:300] or (
-                    response.text[:300] if status >= 400 else "generation failed"
+                error_text = redact_secrets(
+                    str(error_obj.get("message") or "")[:300]
+                    or (response.text[:300] if status >= 400 else "generation failed")
                 )
                 error_class = (
                     classify_failure(status, error_text)
