@@ -1066,13 +1066,14 @@ def test_error_text_never_carries_a_key_value() -> None:
 
     result, snap, cache = asyncio.run(scenario())
     assert result["ok"] is False
+    assert result["error"] == "auth"
     assert result["attempts"] and result["attempts"][0]["error_class"] == "auth"
-    assert "Authentication Fails" in result["error"]
+    assert "Authentication Fails" in result["message"]
+    assert "[redacted]" in result["message"]
     blob = json.dumps({"result": result, "snap": snap, "cache": cache.data})
     assert "SECRETVALUE1234567890" not in blob
     assert "nvapi-" not in blob
     assert "26ee" not in blob
-    assert "[redacted]" in result["error"]
 
 
 def test_redact_url_hides_redis_credentials() -> None:
