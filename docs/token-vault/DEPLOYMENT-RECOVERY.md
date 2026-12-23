@@ -36,8 +36,24 @@ server at the next publish.
   TLS check passes on https and fails on plain http.
 - `aigameria-adk-redis` and `aigameria-adk-libretranslate` are internal to the
   Compose network (Redis publishes only a loopback port for operators).
+- On a single-container platform (FreeMilk preview / Cloud Run) there is no
+  Compose sidecar: `scripts/start.sh` starts the image's own `redis-server`
+  on `127.0.0.1:6379` (append-only, `--maxmemory 64mb --maxmemory-policy
+  volatile-lru`, data in `/app/redis-data`) whenever `AIGAMERIA_REDIS_URL` is
+  unset or loopback, then execs uvicorn. That gives a real Redis for the
+  Vault store, ledger and health, and its data survives a process restart
+  inside the container; a container *replacement* (new publish) starts with
+  an empty `/app/redis-data`. For storage that outlives the container, enter
+  a managed TLS Redis URL (`rediss://…`, e.g. a free Upstash database) in the
+  `AIGAMERIA_REDIS_URL` API key card or `.env`; the VPS Compose URL
+  (`redis://aigameria-adk-redis:6379/3`) is unchanged and skips the bundled
+  server.
 - The Vault store lives in Redis under `aigameria_adk:token_vault:store` with
   no expiry (`ttl=0`), so `volatile-lru` never evicts credentials or usage.
+- `scripts/vault_redis_acceptance.py` (CI job `vault-redis`, `redis:7-alpine`
+  service) starts the real uvicorn process, drives it over real HTTP, then
+  stops and restarts it to prove credentials, provider secret ciphertext,
+  usage, daily quota, rate-limit keys and audit survive in Redis.
 
 ## Deploy
 

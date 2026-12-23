@@ -1,10 +1,12 @@
 # AIGAMERIA Universal Free Token Vault — real HTTP acceptance report
 
 **Final status: PARTIAL** (not PASS, not production-ready). Every security,
-isolation, quota and CI gate passes; the two live gates — a real NVIDIA
-verification with a provider key and a live credential-authenticated Vault
-call from a project — are blocked by credentials the owner has not entered
-yet. Nothing was faked or marked healthy without evidence.
+isolation, quota and CI gate passes, and the persistence gate is now verified
+against a real Redis with a real service restart (section 4); the two live
+gates — a real NVIDIA verification with a provider key and a live
+credential-authenticated Vault call from a project — are blocked by
+credentials the owner has not entered yet. Nothing was faked or marked
+healthy without evidence.
 
 - Tested code commit: `a304f3009ee27f6a23ac01fe558665c4cdde048d` on
   `feat/universal-token-vault` (branch created from
@@ -87,13 +89,17 @@ None of these values was visible to the agent; nothing was substituted.
 | `AIGAMERIA_DEEPSEEK_API_KEY` | FreeMilk API key card (server env) | **not entered yet** | DeepSeek independent verification and Vault routing |
 | `AIGAMERIA_VAULT_MASTER_KEY` | FreeMilk API key card (new, server env) | **not entered yet** | Encrypted provider key storage (`PUT /admin/providers/{p}/key`); env provider keys work without it |
 | `NVIDIA_API_KEY` | GitHub repository secret | **not set** | The `nvidia-live` CI job (logs: "Repository secret NVIDIA_API_KEY is not set; live NVIDIA tests were skipped (nothing faked).") |
-| Redis | Preview runtime | `redis: unavailable` (memory fallback) | Persisting Vault credentials/secrets across restarts on the preview |
+| Redis | Preview runtime + CI | CI: `PASS` in job `vault-redis` (real redis:7-alpine, restart persistence verified — section 4). Preview: bundled loopback Redis, `"redis":"ok"` over HTTP; survives a process restart inside the container but not a container replacement | Durable storage across preview/container replacements needs an external Redis URL |
+| `AIGAMERIA_REDIS_URL` | FreeMilk API key card (new, server env) | **not entered yet** | Durable Redis for the preview (e.g. Upstash `rediss://…`); without it the preview uses its bundled loopback Redis |
 
 ### Secure unblock workflow (no secret pasted in chat)
 
 1. In the FreeMilk app enter the four API key card values above (the admin
    token and vault master key are long random strings you choose; the NVIDIA
    and DeepSeek keys come from build.nvidia.com / platform.deepseek.com).
+   Optionally also enter `AIGAMERIA_REDIS_URL` (a free Upstash `rediss://…`
+   URL) so the preview's Vault store, quotas and credentials outlive a
+   container replacement instead of using the bundled loopback Redis.
 2. In GitHub → repository → Settings → Secrets and variables → Actions add
    `NVIDIA_API_KEY`.
 3. Publish the preview; the Vault's `status` should move from
@@ -108,3 +114,43 @@ None of these values was visible to the agent; nothing was substituted.
 
 Only after steps 4–5 answer with real evidence can this report move from
 PARTIAL to PASS.
+
+
+## 4. Persistence gate — PASS (real Redis, real HTTP, real restart)
+
+- Commit `046d4ca290b3710626524f770bafe4ec7d036435`; CI run
+  https://github.com/pedrammokarrami/aigameria--backend-v2/actions/runs/51424816657
+  — **7 jobs passed**, including new job `vault-redis`
+  (`158902325057`, 1m 40s) against the `redis:7-alpine` service.
+- `scripts/vault_redis_acceptance.py` starts the real uvicorn process, drives
+  it over real HTTP sockets (https enforced through `X-Forwarded-Proto`), then
+  kills and restarts the process and continues. All 29 `[PASS]` lines passed:
+  - real Redis PING; real uvicorn healthy with `redis ok`;
+  - plain http → `403 tls_required`; admin without token → `401`, wrong token
+    → `403`; three project credentials issued (`201`), none stored raw in
+    Redis; no secret in the harness output;
+  - daily quota: two counted requests (`503 vault_not_configured` with no
+    provider key — honest, no fake provider), the third `429 quota_exceeded`;
+  - rate limit: 3/3 admitted, the 4th `429 rate_limited`; `/usage` reports
+    exactly 3 requests, 3 errors, 3 history rows;
+  - provider key via admin `PUT` → not echoed; stored as Fernet ciphertext
+    (`gAAAA…`) in Redis; Vault store TTL `-1` (no expiry); rate keys present;
+  - **restart**: service stopped and started again → credential issued before
+    the restart still authenticates, usage still 3 requests (not reset), daily
+    quota still `429 quota_exceeded` (not reset), provider ciphertext still
+    `stored_secret: true` / `key_source: vault`, store persistence `redis`,
+    audit trail persisted;
+  - credential rotation → old credential `401 credential_invalid` at once,
+    new credential keeps the same project usage; revocation → `401
+    credential_revoked`; expiry (60 s TTL) → `401 credential_expired`; store
+    stayed in Redis without expiry through the run.
+- **Preview (real HTTP):** after publishing `046d4ca`, `GET /health` answers
+  `200` with `"status":"ok"` and `"redis":"ok"` — the bundled loopback
+  `redis-server` started by `scripts/start.sh` is connected and serving. No
+  real project credential was issued on the preview yet (its store is still
+  container-scoped until `AIGAMERIA_REDIS_URL` points at durable Redis, and
+  the admin token is not configured).
+- **Still blocked on owner input:** `NVIDIA_API_KEY` GitHub secret remains
+  unset (the `nvidia-live` job in this run passed as *skipped* with its exact
+  message), and all FreeMilk card values remain "not entered yet" — see the
+  exact list below.
