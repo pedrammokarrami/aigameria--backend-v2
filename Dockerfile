@@ -14,11 +14,19 @@ RUN apt-get update \
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+# The hearing model (faster-whisper) is fetched once into the image, so the
+# first recording on the server is transcribed at once with no download wait.
+ARG AIGAMERIA_STT_MODEL=small
+ENV HF_HOME=/opt/hf
+RUN mkdir -p /opt/hf \
+    && (python -c "from faster_whisper import WhisperModel; WhisperModel('${AIGAMERIA_STT_MODEL}', device='cpu', compute_type='int8')" \
+        || echo 'the hearing model will be fetched on first use')
+
 COPY app ./app
 COPY scripts ./scripts
 
 RUN useradd --create-home --uid 10001 aigameria \
-    && chown -R aigameria:aigameria /app
+    && chown -R aigameria:aigameria /app /opt/hf
 
 USER aigameria
 

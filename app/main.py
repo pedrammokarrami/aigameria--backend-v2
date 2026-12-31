@@ -42,7 +42,7 @@ from .schemas import (
 from .singleflight import SingleFlight
 from .speech import genre_of, speech_plan
 from .translator import detect_language, translate_line, translate_strings
-from .hear import hear
+from .hear import hear, warm
 from .say import say
 
 log = logging.getLogger(__name__)
@@ -104,9 +104,14 @@ async def lifespan(app: FastAPI):
         "up" if cache.redis_ok else "memory-only",
     )
 
+    # The hearing model is loaded in the background from the moment the service
+    # starts, so the first recording is not the one paying for a cold model.
+    hearing = asyncio.create_task(warm())
+
     try:
         yield
     finally:
+        hearing.cancel()
         await free_tokens.stop_background()
         await cache.close()
         await client.aclose()

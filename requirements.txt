@@ -13,5 +13,9 @@ deep-translator>=1.11,<2.0
 # The lighter voice path: keyless Edge voices for speech, faster-whisper (CPU) for words.
 edge-tts>=6.1,<8.0
 faster-whisper>=1.0,<2.0
+# faster-whisper asks PyAV for `metadata_errors`, which PyAV 19 took out of
+# `av.open`: a recording is read with a PyAV that still has it, or every
+# recording is refused with `open() got an unexpected keyword argument`.
+av==16.1.0
 google-adk>=0.4,<2.0
 litellm>=1.55
